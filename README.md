@@ -13,7 +13,7 @@ git clone https://github.com/adamo1139/mikolai-tts-mikroskopijny.git
 cd mikolai-tts-mikroskopijny
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install -e '.[pack]'
+python -m pip install -e '.[pack,hf]'
 OMP_NUM_THREADS=1 python -m unittest discover -s tests -v
 ```
 
@@ -98,3 +98,30 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m mikroskopijny.infer \
 ```
 
 Kod jest dostępny na licencji [Apache 2.0](LICENSE). Źródła i zakres adaptacji opisują [NOTICE](NOTICE) oraz [NOTICE.tyci](NOTICE.tyci).
+
+## Wydanie głosu Poziomka
+
+[Szablon karty modelu](hf/README.md) zawiera teksty sześciu próbek oraz przykłady syntezy w Pythonie i z terminala. Skrypt uzupełnia kartę danymi z treningu, rozmiarem zapisanych wag i identyfikatorem bieżącego commitu. Przygotuj wydanie z czystej kopii kodu, którą można pobrać z GitHuba.
+
+Po zakończeniu treningu na rigga, w aktywnym środowisku z PyTorch i `safetensors`, uruchom z katalogu repozytorium
+
+```bash
+bash scripts/prepare_release.sh
+```
+
+Skrypt szuka jednego pliku `../modele/*mikroskopijny*/step-00150000.pt`. Możesz też wskazać katalog treningu i nowy katalog docelowy jako dwa argumenty. W przypadku braku ostatniego pliku numerowanego eksporter sprawdzi krok w `last.pt` we wskazanym katalogu. Kopiuje cztery checkpointy i liczy średnią arytmetyczną wag EMA generatora z kroków 120 000, 130 000, 140 000 i 150 000. Sumuje w FP64 i zapisuje wynik w FP32. Inny zestaw kroków można podać przez `python -m mikroskopijny.release --run "$out" --steps 130000 140000 150000 --output ../syntezy/mikroskopijny_3`.
+
+Domyślnie wynik trafia do `../syntezy/mikroskopijny_150k`. Eksporter zostawia istniejące wydania bez zmian i niczego nie wysyła do sieci.
+
+- `checkpoints/` zawiera prywatne kopie pełnych checkpointów.
+- `porownanie/` zawiera próbki „Wypad na plażę” z ostatniego EMA i z WSM z tym samym ziarnem.
+- Tylko `hf/` jest przeznaczony do wysłania na Hugging Face po odsłuchu. Zawiera wagi generatora, konfigurację, kartę, licencję i sześć plików WAV wygenerowanych z ponownie wczytanych wag.
+
+Przykład syntezy lokalnej z gotowego wydania
+
+```bash
+python -m mikroskopijny.infer --model ../syntezy/mikroskopijny_150k/hf \
+  --text "Dzień dobry! Jak się masz?" --output poziomka.wav
+```
+
+Do pobierania modeli przez `--repo` i `load_hf` zainstaluj dodatek `python -m pip install -e '.[hf]'`. Opcja `--revision` wskazuje wersję repozytorium modelu.

@@ -283,7 +283,7 @@ class TinyTTS(nn.Module):
         return dict(logd=logd.float(), pit=pit.float(), f0n=f0n, vuv=vuv, logAh=logAh, logAn=logAn)
 
     @torch.no_grad()
-    def infer(self, ids, stress, speed=1.0, max_frames=6000):
+    def infer(self, ids, stress, speed=1.0, max_frames=6000, *, generator=None):
         """One sentence with no padding. Keep optional pauses and all phones."""
         if not math.isfinite(speed) or speed <= 0:
             raise ValueError("speed must be positive")
@@ -304,4 +304,5 @@ class TinyTTS(nn.Module):
         def extend(t):
             return torch.cat((t, t[:, -1:]), dim=1)
 
-        return self.dsp(extend(hz), extend((vuv > 0).float()), extend(harm), extend(noise))[0]
+        excitation = torch.randn(1, frames * self.cfg.hop, device=ids.device, generator=generator)
+        return self.dsp(extend(hz), extend((vuv > 0).float()), extend(harm), extend(noise), excitation)[0]

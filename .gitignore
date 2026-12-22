@@ -8,3 +8,4 @@ runs/
 .ruff_cache/
 build/
 dist/
+*.safetensors
