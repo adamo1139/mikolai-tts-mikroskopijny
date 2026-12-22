@@ -13,12 +13,13 @@ def mean(x, weight):
     return (x * weight).sum() / weight.sum().clamp_min(1)
 
 
-def spectrum(x, n):
+def spectrum(x, window):
+    n = window.numel()
     return torch.stft(
         x.float(),
         n,
         hop_length=n // 4,
-        window=torch.hann_window(n, device=x.device),
+        window=window,
         pad_mode="constant",
         return_complex=True,
     ).abs()
@@ -27,6 +28,9 @@ def spectrum(x, n):
 class SpectralLoss(nn.Module):
     def __init__(self, c):
         super().__init__()
+        self.sizes = (256, 512, 1024, 2048)
+        for n in self.sizes:
+            self.register_buffer(f"win{n}", torch.hann_window(n), persistent=False)
         bins = hz2mel(torch.linspace(0, c.sr / 2, c.n_fft // 2 + 1))
         centers = torch.linspace(0, bins[-1], c.n_mels + 2)
         bands = (1 - (bins[None, :] - centers[1:-1, None]).abs() / centers[1]).clamp_min(0)
@@ -34,8 +38,9 @@ class SpectralLoss(nn.Module):
 
     def forward(self, fake, real):
         stft = 0
-        for n in (256, 512, 1024, 2048):
-            a, b = spectrum(torch.cat([fake, real]), n).chunk(2)
+        joined = torch.cat([fake, real])
+        for n in self.sizes:
+            a, b = spectrum(joined, getattr(self, f"win{n}")).chunk(2)
             sc = (a - b).norm(dim=(1, 2)) / b.norm(dim=(1, 2)).clamp_min(1.0)
             stft = stft + sc.mean() + F.l1_loss((a + 1e-4).log(), (b + 1e-4).log())
             if n == 1024:
@@ -67,7 +72,16 @@ def acoustic_step(model, net, batch, spectral, device, crop, bf16):
     starts = (torch.rand(len(valid), device=device) * (b["frames"] - size)).long()
     rows = torch.arange(len(valid), device=device)[:, None]
     idx = starts[:, None] + torch.arange(size + 1, device=device)
-    real = b["wave"][rows, starts[:, None] * cfg.hop + torch.arange(size * cfg.hop, device=device)]
+    if "pcm" in b:
+        from .crop import pcm_crop
+
+        real = pcm_crop(b["pcm"], b["offsets"], starts * cfg.hop, size * cfg.hop)
+        if "raw_rows" in b:
+            raw_starts = starts.index_select(0, b["raw_rows"]) * cfg.hop
+            raw_idx = raw_starts[:, None] + torch.arange(size * cfg.hop, device=device)
+            real.index_copy_(0, b["raw_rows"], b["wave"].gather(1, raw_idx))
+    else:
+        real = b["wave"][rows, starts[:, None] * cfg.hop + torch.arange(size * cfg.hop, device=device)]
     hz = (b["pitch"][rows, idx].exp() * 200).clamp(50, 600)
     fake = net.dsp(hz, b["voiced"][rows, idx], out["logAh"][rows, idx], out["logAn"][rows, idx])
     stft, mel = spectral(fake, real)
@@ -92,6 +106,8 @@ class Critics(nn.Module):
     def __init__(self):
         super().__init__()
         self.sizes = (512, 1024, 2048)
+        for n in self.sizes:
+            self.register_buffer(f"win{n}", torch.hann_window(n), persistent=False)
         self.nets = nn.ModuleList(
             nn.ModuleList(
                 [
@@ -109,7 +125,7 @@ class Critics(nn.Module):
         wave = torch.cat([fake, real])
         outs = []
         for n, net in zip(self.sizes, self.nets):
-            x = (spectrum(wave, n) + 1e-4).log().unsqueeze(1)
+            x = (spectrum(wave, getattr(self, f"win{n}")) + 1e-4).log().unsqueeze(1)
             features = []
             for layer in net:
                 x = layer(x)

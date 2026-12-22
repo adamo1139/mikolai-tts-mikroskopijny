@@ -1,7 +1,7 @@
 """Read-only adapter for mikolai-tts-tyci pack.py format 1.
 
 Each rank decodes a window of consecutive training batches in its own thread.
-Only host arrays cross the thread boundary. The last window may be partial.
+CUDA crops retain owned PCM16 buffers. The last window may be partial.
 """
 
 import hashlib
@@ -13,11 +13,32 @@ from concurrent.futures import ThreadPoolExecutor
 from itertools import islice
 
 import numpy as np
+import torch
 from scipy.signal import resample_poly
 
 from .data import collate
 
 ENTRY = struct.Struct("<Q6Ii4I")
+
+
+def windows(plan, target):
+    """Keep local batches intact even with a variable number of utterances."""
+    groups = []
+    count = 0
+    for batch in plan:
+        groups.append(batch)
+        count += len(batch)
+        if count >= target:
+            yield groups
+            groups, count = [], 0
+    if groups:
+        yield groups
+
+
+def init_worker(device):
+    if device.type == "cuda":
+        torch.cuda.set_device(device)
+        torch.cuda.set_stream(torch.cuda.Stream(device=device))
 
 
 class Pack:
@@ -62,7 +83,7 @@ class Pack:
             raise ValueError(f"bad Opus stream {i}")
         return row, pro, (packets, sizes, 1, gain, total, skip, end)
 
-    def window(self, groups, device):
+    def window(self, groups, device, gpu_crops):
         records = [self.read(i) for batch in groups for i in batch]
         streams = [stream for _, _, stream in records if isinstance(stream, tuple)]
         if device.type == "cuda" and streams:
@@ -70,45 +91,87 @@ class Pack:
             from opus_gpu._cuda import decode_group
             from opus_gpu._ogg import Stream
 
-            with cupy.cuda.Device(device.index), cupy.cuda.Stream(non_blocking=True):
+            # Both libraries use the worker's persistent, nonblocking stream.
+            stream = torch.cuda.current_stream(device)
+            with cupy.cuda.ExternalStream(stream.cuda_stream):
                 decoded = list(
                     decode_group(
                         [Stream(*s) for s in streams],
                         [row["id"] for row, _, s in records if isinstance(s, tuple)],
-                        output="numpy",
+                        output="cupy" if gpu_crops else "numpy",
                     )
                 )
-        else:
-            decoded = [cpu_decode(s) for s in streams]
-        if len(decoded) != len(streams):
+                batches = self.assemble(groups, records, decoded, gpu_crops)
+                if gpu_crops:
+                    # Finish the D2D copies before releasing the CuPy owners.
+                    # Only the prefetch thread waits, once per window.
+                    stream.synchronize()
+                return batches
+        return self.assemble(groups, records, [cpu_decode(s) for s in streams], False)
+
+    def assemble(self, groups, records, decoded, gpu_crops):
+        if len(decoded) != sum(isinstance(s, tuple) for _, _, s in records):
             raise ValueError("incomplete Opus decode")
         waves = iter(decoded)
-        items = []
-        for row, pro, wave in records:
-            if isinstance(wave, tuple):
-                pcm = next(waves).reshape(-1).astype(np.float32) / 32768
-                wave = resample_poly(pcm, 1, 2).clip(-1, 1)
-            else:
-                wave = wave.copy()
-            items.append(self.corpus.example(row, pro, wave))
-        it = iter(items)
-        return [collate(list(islice(it, len(group)))) for group in groups]
+        pending = iter(records)
+        batches = []
+        for group in groups:
+            rows = list(islice(pending, len(group)))
+            # When a record contains preconverted PCM, use a zero-length
+            # entry in the decoder offset table and insert its float crop later.
+            items, clips, lengths, raw, raw_rows = [], [], [], [], []
+            for index, (row, pro, wave) in enumerate(rows):
+                if isinstance(wave, tuple):
+                    pcm = next(waves).reshape(-1)
+                    if gpu_crops:
+                        clip = torch.from_dlpack(pcm)
+                        if clip.dtype != torch.int16 or not clip.is_contiguous():
+                            raise ValueError("invalid PCM16 decoder output")
+                        clips.append(clip)
+                        lengths.append(clip.numel())
+                        items.append(self.corpus.example(row, pro, samples=(clip.numel() + 1) // 2))
+                        continue
+                    wave = resample_poly(pcm.astype(np.float32) / 32768, 1, 2).clip(-1, 1)
+                else:
+                    wave = wave.copy()
+                item = self.corpus.example(row, pro, wave)
+                if gpu_crops:
+                    lengths.append(0)
+                    raw.append(item.pop("wave"))
+                    raw_rows.append(index)
+                items.append(item)
+            batch = collate(items)
+            if clips:
+                # A batch owns its storage independently of the large decoder allocation.
+                batch["pcm"] = torch.cat(clips)
+                batch["offsets"] = torch.tensor([0] + lengths).cumsum(0)
+                if raw:
+                    batch["raw_rows"] = torch.tensor(raw_rows)
+            if raw:
+                batch["wave"] = torch.nn.utils.rnn.pad_sequence(raw, batch_first=True)
+            batches.append(batch)
+        return batches
 
-    def batches(self, plan, device, decode_size):
-        batch_iter = iter(plan)
-        width = max(1, decode_size // plan.batch)
-        with ThreadPoolExecutor(1, thread_name_prefix="opus") as pool:
+    def batches(self, plan, device, decode_size, gpu_crops=False):
+        chunks = windows(plan, decode_size)
+        with ThreadPoolExecutor(
+            1, thread_name_prefix="opus", initializer=init_worker, initargs=(device,)
+        ) as pool:
 
             def submit():
-                groups = list(islice(batch_iter, width))
+                groups = next(chunks, None)
                 if groups:
-                    return pool.submit(self.window, groups, device)
+                    return pool.submit(self.window, groups, device, gpu_crops)
 
             job = submit()
             while job:
                 ready = job.result()
                 job = submit()
-                yield from ready
+                for batch in ready:
+                    if "pcm" in batch:
+                        batch["pcm"].record_stream(torch.cuda.current_stream(device))
+                    yield batch
+                del ready
 
 
 def cpu_decode(stream):

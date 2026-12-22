@@ -101,7 +101,7 @@ class Corpus:
             pro, wave = data["prosody"].numpy(), data["wave"].numpy()
         return self.example(row, pro, wave)
 
-    def example(self, row, pro, wave):
+    def example(self, row, pro, wave=None, *, samples=None):
         n = row["frames"]
         ids, stress, dur = (row[k] for k in ("tokens", "stress", "durations"))
         if (
@@ -121,12 +121,15 @@ class Corpus:
             and all(d >= int(t in PHONE_IDS) for t, d in zip(ids, dur))
         ):
             raise ValueError(f"invalid token durations or stress: {row['id']}")
+        if wave is not None:
+            if wave.ndim != 1 or not np.isfinite(wave).all():
+                raise ValueError(f"invalid waveform: {row['id']}")
+            samples = len(wave)
         if (
             pro.shape != (n, 3)
-            or wave.ndim != 1
-            or not 0 <= n * 256 - len(wave) < 256
+            or samples is None
+            or not 0 <= n * 256 - samples < 256
             or not np.isfinite(pro).all()
-            or not np.isfinite(wave).all()
         ):
             raise ValueError(f"invalid audio/prosody: {row['id']}")
         # Tyci stores ln(F0/200). Interpolate unvoiced spans in log space.
@@ -138,15 +141,17 @@ class Corpus:
         boundaries = np.r_[0, np.cumsum(dur)]
         sums = np.diff(np.r_[0.0, pitch.cumsum(dtype=np.float64)][boundaries])
         token_pitch = (sums / np.maximum(dur, 1)).astype(np.float32)
-        return dict(
+        item = dict(
             ids=torch.tensor(ids),
             stress=torch.tensor(stress),
             dur=torch.tensor(dur),
             pitch=torch.from_numpy(pitch),
             voiced=torch.from_numpy(voiced),
             token_pitch=torch.from_numpy(token_pitch),
-            wave=torch.from_numpy(wave.astype(np.float32, copy=False)),
         )
+        if wave is not None:
+            item["wave"] = torch.from_numpy(wave.astype(np.float32, copy=False))
+        return item
 
 
 def collate(items):
@@ -159,10 +164,25 @@ def collate(items):
 class Batches:
     """Every rank takes a disjoint slice of the same shuffled global batch."""
 
-    def __init__(self, lengths, batch, rank, world, seed, start, stop):
+    def __init__(self, lengths, batch, rank, world, seed, start, stop, frame_budget=0):
         self.lengths, self.batch, self.rank, self.world = lengths, batch, rank, world
         self.seed, self.start, self.stop = seed, start, stop
-        self.per_epoch = len(lengths) // (batch * world)
+        self.cuts = None
+        if frame_budget:
+            if max(lengths) > frame_budget:
+                raise ValueError("frame budget smaller than the longest recording")
+            # A stable histogram makes the number of steps independent of epoch.
+            # Randomize within 32-frame bands, then shuffle the global batches.
+            self.bands = np.minimum((np.asarray(lengths) + 31) // 32 * 32, frame_budget)
+            widths = np.sort(self.bands)[::-1]
+            self.cuts = [0]
+            while len(lengths) - self.cuts[-1] >= world:
+                i = self.cuts[-1]
+                count = min(batch, frame_budget // int(widths[i]), (len(lengths) - i) // world)
+                self.cuts.append(i + world * count)
+            self.per_epoch = len(self.cuts) - 1
+        else:
+            self.per_epoch = len(lengths) // (batch * world)
         if self.per_epoch < 1:
             raise ValueError("training split smaller than one global batch")
 
@@ -172,6 +192,15 @@ class Batches:
         while step < self.stop:
             epoch, within = divmod(step, self.per_epoch)
             rng = np.random.default_rng(self.seed + epoch)
+            if self.cuts is not None:
+                order = rng.permutation(len(self.lengths))
+                indices = order[np.argsort(-self.bands[order], kind="stable")]
+                for i in rng.permutation(self.per_epoch)[within:]:
+                    yield indices[self.cuts[i] + self.rank : self.cuts[i + 1] : self.world].tolist()
+                    step += 1
+                    if step >= self.stop:
+                        return
+                continue
             indices = rng.permutation(len(self.lengths))[: self.per_epoch * size]
             # Shuffle locally across 32 global batches, then group similar lengths.
             for pos in range(0, len(indices), size * 32):

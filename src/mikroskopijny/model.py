@@ -173,6 +173,7 @@ class HNSynth(nn.Module):
     def __init__(self, c):
         super().__init__()
         self.c = c
+        self.fused = False
         H = c.n_harm
         self.register_buffer("harm", torch.arange(1, H + 1).float(), persistent=False)
         self.register_buffer("win", torch.hann_window(c.n_fft), persistent=False)
@@ -209,15 +210,20 @@ class HNSynth(nn.Module):
         i0 = i0.long()
         e = logAh.gather(-1, i0) * (1 - fr) + logAh.gather(-1, i0 + 1) * fr
         amp = e.exp() * alive * voiced.unsqueeze(-1)
-        amp = F.interpolate(amp.transpose(1, 2), size=L + 1, mode="linear", align_corners=True)[..., :L]
         f0s = F.interpolate(f0.unsqueeze(1), size=L + 1, mode="linear", align_corners=True)[:, 0, :L]
         # phase: fp32 cumsum is accurate enough for short training crops and much
         # faster than fp64 on commodity GPUs; long utterances (inference) keep fp64.
         pd = torch.float64 if L > 32768 else torch.float32
         phase = torch.cumsum(f0s.to(pd) * (2 * math.pi / c.sr), dim=1).remainder(2 * math.pi).float()
-        harm = (
-            amp * torch.sin(phase.unsqueeze(1) * self.harm.view(1, -1, 1) + self.theta.view(1, -1, 1))
-        ).sum(1)
+        if self.fused and self.training:
+            from .harmonics import Oscillator
+
+            harm = Oscillator.apply(amp, phase, self.theta)
+        else:
+            amp = F.interpolate(amp.transpose(1, 2), size=L + 1, mode="linear", align_corners=True)[..., :L]
+            harm = (
+                amp * torch.sin(phase.unsqueeze(1) * self.harm.view(1, -1, 1) + self.theta.view(1, -1, 1))
+            ).sum(1)
         # noise: white noise shaped by a time-varying magnitude filter in the STFT domain
         if noise is None:
             noise = torch.randn(B, L, device=f0.device)

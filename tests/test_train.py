@@ -80,12 +80,14 @@ class Tests(unittest.TestCase):
             patch("torch.cuda.set_device"),
             patch(
                 "torch.distributed.init_process_group",
-                side_effect=lambda backend: observed.append((backend, os.environ["NCCL_P2P_LEVEL"])),
+                side_effect=lambda backend, device_id: observed.append(
+                    (backend, os.environ["NCCL_P2P_LEVEL"], str(device_id))
+                ),
             ),
             patch("mikroskopijny.train.run"),
         ):
             main()
-        self.assertEqual(observed, [("nccl", "SYS")])
+        self.assertEqual(observed, [("nccl", "SYS", "cuda:7")])
 
     def test_explicit_ddp_placement(self):
         # DDP with a device ID would also scatter the CPU-only lengths.
@@ -190,6 +192,33 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "durations"):
             Corpus(path)[0]
 
+    @unittest.skipUnless(os.getenv("TRITON_INTERPRET") == "1", "requires Triton in interpreter mode")
+    def test_mixed_pcm_targets(self):
+        ds = Corpus(self.d / "train.jsonl")
+        pack = Pack.__new__(Pack)
+        pack.corpus = ds
+        records, decoded = [], []
+        for i in range(len(ds)):
+            row = ds.row(i)
+            pro = np.load(self.d / row["path"])
+            wave = ds[i]["wave"].numpy()
+            if i == 1:
+                records.append((row, pro, wave))
+            else:
+                records.append((row, pro, ()))
+                decoded.append(np.repeat((wave * 32768).astype("i2"), 2))
+        ref = pack.assemble([[0, 1, 2], [3]], records, decoded, False)
+        fast = pack.assemble([[0, 1, 2], [3]], records, decoded, True)
+        net = TinyTTS(Config())
+        spec = SpectralLoss(net.cfg)
+        for batch, other in zip(ref, fast):
+
+            def render(b):
+                torch.manual_seed(7)
+                return acoustic_step(net, net, b, spec, torch.device("cpu"), 5, False)[-1]
+
+            torch.testing.assert_close(render(batch), render(other), rtol=0, atol=1e-6)
+
     def test_packed_fallback(self):
         ds = Corpus(self.d / "train.jsonl")
         data = bytearray()
@@ -285,5 +314,9 @@ class Tests(unittest.TestCase):
         self.assertGreater(last["crop_seconds_per_second"], 0)
         self.assertIn("val_mel", last)
         self.assertIn("adversarial", last)
+        changed = run("c", "--resume", str(d / "a/step-00000003.pt"), "--reset-sampler", "--max-batch", "3")
+        self.assertEqual(changed["sampler_start"], 3)
+        self.assertEqual(changed["identity"]["batch_size"], 3)
+        self.assertEqual(next(iter(changed["optimizer"]["state"].values()))["step"], 4)
         with self.assertRaises(FileExistsError):
             run("a")

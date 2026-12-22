@@ -10,3 +10,6 @@ The Polish phonemizer wymowa and tokenization in text.py come from
 https://github.com/adamo1139/mikolai-tts-tyci/tree/7296763199dc36afcd82ec1fc3bc64b65b0aeb6e
 (Apache License 2.0). See NOTICE.tyci for upstream notices. No pretrained
 weights, voice recordings or training datasets are part of this repository.
+
+The PCM crop kernel in src/mikroskopijny/crop.py adapts the 41-tap decimator
+from mikolai-tts-tyci (same revision as above) to random training segments.

@@ -47,9 +47,10 @@ torchrun --standalone --nproc_per_node=8 --tee 3 --log-dir "${out}_logs" \
   -m mikroskopijny.train \
   --train "$ann/train.tyci100k.jsonl" \
   --validation "$ann/validation.tyci100k.jsonl" \
-  --pack ../dane/tyci_full_pack_v1 --opus-batch-size 384 \
+  --pack ../dane/tyci_full_pack_v1 --opus-batch-size 1024 \
   --output "$out" --device cuda --bf16 \
-  --steps 150000 --batch-size 6 --crop 128 --seed 42 \
+  --steps 150000 --max-batch 64 --batch-frames 40000 --crop 128 --seed 42 \
+  --gpu-crops --fused-harmonics --fused-adamw \
   --learning-rate 0.001 --lr-schedule constant --ema 0.999 \
   --gan-start 90000 --critic-lr 0.0002 \
   --log-every 50 --save-every 1000 --keep-every 10000 \
@@ -57,11 +58,17 @@ torchrun --standalone --nproc_per_node=8 --tee 3 --log-dir "${out}_logs" \
   --wandb mikolai --wandb-name "$(basename "$out")"
 ```
 
-Batch globalny to 48 wypowiedzi. Każdy proces przygotowuje kolejne grupy po 384 nagrania, czyli 64 lokalne batche. Dekoder Opus na GPU przekazuje PCM do pamięci hosta, gdzie CPU zmienia częstotliwość próbkowania. DDP synchronizuje gradienty co krok. BF16 obejmuje część neuronową generatora. Syntezator i obliczenia widmowe pracują w FP32.
+Na każdą kartę przypada do 64 wypowiedzi i do 40 000 ramek z dopełnieniem. Sampler grupuje podobne długości, losuje kolejność batchy i daje każdej karcie tyle samo wypowiedzi w danym kroku. Globalny batch wynosi maksymalnie 512 wypowiedzi. DDP synchronizuje gradienty co krok. BF16 obejmuje część neuronową generatora. Syntezator i obliczenia widmowe pracują w FP32.
+
+Każdy proces zbiera całe batche do osiągnięcia 1024 nagrań (ostatnia grupa może być krótsza). W tle `opus_gpu` dekoduje skompresowane rekordy na karcie tego procesu. PCM16 zostaje na GPU. Kernel Tritona zmienia częstotliwość próbkowania z 48 na 24 kHz tylko dla wybranego wycinka, uwzględniając sąsiednie próbki na brzegach filtra. Rekordy zapisane jako PCM 24 kHz są obsługiwane osobno w tym samym batchu.
+
+Trening na GPU domyślnie używa Tritona do syntezy harmonicznych i wycinania fragmentów Opus oraz scalonego optymalizatora AdamW. Opcje `--no-gpu-crops --no-fused-harmonics --no-fused-adamw` włączają implementacje referencyjne. W trybie CPU te optymalizacje są wyłączone. Testy kerneli można uruchomić na CPU z zainstalowanym Tritonem przez `TRITON_INTERPRET=1 OMP_NUM_THREADS=1 python -m unittest discover -s tests -v`.
 
 Przy treningu na wielu GPU trener zawsze ustawia `NCCL_P2P_LEVEL=SYS` przed inicjalizacją NCCL, także przy wznowieniu. Pozwala to na P2P między węzłami NUMA. Ustawienia `NCCL_SHM_DISABLE=1` i `NCCL_CUMEM_HOST_ENABLE=0` w przykładzie służą do obejścia problemu z pamięcią współdzieloną na tej maszynie. Na innych maszynach można je pominąć.
 
 Przy wznowieniu powtórz polecenie z dodatkowym argumentem `--resume "$out/last.pt"`. Zachowaj te same dane, tryb odczytu, liczbę procesów, batch na proces i seed. Opcja `--steps` określa docelowy numer kroku. Aby wrócić do starszego `step-*.pt`, wskaż go przez `--resume` i podaj nowy, pusty katalog wyników.
+
+Aby zmienić limity batcha przy wznowieniu, dodaj jednorazowo `--reset-sampler`. Wagi, EMA, optymalizatory i numer kroku pozostają zachowane. Kolejność przykładów rozpoczyna się od nowej pierwszej epoki, więc część danych może się powtórzyć. Aby wznowić stary trening bez zmiany kolejności, użyj `--batch-size 6 --batch-frames 0`.
 
 ## Learning rate i W&B
 
@@ -77,6 +84,8 @@ Model przewiduje czas trwania głosek, wysokość głosu, dźwięczność i obwi
 
 - Funkcja straty obejmuje czas trwania, wysokość głosu, dźwięczność, STFT dla czterech rozmiarów okna i log-mel. Od kroku 90 000 dochodzą trzy dyskryminatory widmowe z LS-GAN i dopasowaniem cech. Ustaw `--gan-start 0`, aby wyłączyć GAN.
 - `metrics.jsonl` i konsola pokazują średnie z okna. `audio_seconds_per_second` liczy pełne długości wypowiedzi na wszystkich kartach, a `crop_seconds_per_second` tylko fragmenty objęte stratą widmową. Przy 128 ramkach to maksymalnie 1,365 s na nagranie. Oba pomiary pomijają zapis i walidację.
+- `data_wait_seconds` mierzy czas oczekiwania na gotowy batch na krok, uśredniony po procesach. `batch_per_gpu` to średnia liczba wypowiedzi na kartę i krok, a `gpu_crop_fraction` to udział wypowiedzi przetworzonych przez kernel zmiany częstotliwości. `cpu_seconds_per_1000_audio` sumuje czas CPU procesów treningowych na 1000 sekund nagrań.
+- Opcja `--profile-steps 4` po dziesięciu krokach rozgrzewki zapisuje pliki `profile-step-*-rank-*.txt` z tabelami operatorów na każdym procesie. Pomiar spowalnia pierwsze okno raportowania.
 - `last.pt` zawiera stan treningu, w tym optymalizatory i EMA. `inference.pt` zawiera wagi EMA oraz metadane. `sample-*.wav` pozwala śledzić jakość samodzielnej syntezy. Tekst próbki można zmienić przez `--prompt`.
 
 ## Synteza na CPU
