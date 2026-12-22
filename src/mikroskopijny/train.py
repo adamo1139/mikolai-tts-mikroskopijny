@@ -319,6 +319,11 @@ def main():
     rank = int(os.environ.get("RANK", 0))
     device = torch.device("cpu")
     if a.device == "cuda":
+        if world > 1:
+            # Allow P2P across the two NUMA nodes before NCCL initializes.
+            os.environ["NCCL_P2P_LEVEL"] = "SYS"
+            if rank == 0:
+                print("NCCL_P2P_LEVEL=SYS", flush=True)
         device = torch.device("cuda", int(os.environ.get("LOCAL_RANK", 0)))
         torch.cuda.set_device(device)
     if world > 1:

@@ -37,6 +37,9 @@ source ../trening/.venv/bin/activate
 export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 export PYTHONUNBUFFERED=1
+export NCCL_P2P_LEVEL=SYS
+export NCCL_SHM_DISABLE=1
+export NCCL_CUMEM_HOST_ENABLE=0
 ann=../dane/tyci_full_annotations_v1
 out=../modele/mikolai_mikroskopijny_v1
 
@@ -54,6 +57,8 @@ torchrun --standalone --nproc_per_node=8 --tee 3 --log-dir "${out}_logs" \
 ```
 
 Batch globalny to 48 wypowiedzi. Każdy proces przygotowuje kolejne grupy po 384 nagrania, czyli 64 lokalne batche. Dekoder Opus na GPU przekazuje PCM do pamięci hosta, gdzie CPU zmienia częstotliwość próbkowania. DDP synchronizuje gradienty co krok. BF16 obejmuje część neuronową generatora. Syntezator i obliczenia widmowe pracują w FP32.
+
+Przy treningu na wielu GPU trener zawsze ustawia `NCCL_P2P_LEVEL=SYS` przed inicjalizacją NCCL, także przy wznowieniu. Pozwala to na P2P między węzłami NUMA. Ustawienia `NCCL_SHM_DISABLE=1` i `NCCL_CUMEM_HOST_ENABLE=0` w przykładzie służą do obejścia problemu z pamięcią współdzieloną na tej maszynie. Na innych maszynach można je pominąć.
 
 Przy wznowieniu powtórz polecenie z dodatkowym argumentem `--resume "$out/last.pt"`. Zachowaj te same dane, tryb odczytu, liczbę procesów, batch na proces i seed. Opcja `--steps` określa docelowy numer kroku i koniec kosinusowego harmonogramu LR. Aby wrócić do starszego `step-*.pt`, wskaż go przez `--resume` i podaj nowy, pusty katalog wyników.
 

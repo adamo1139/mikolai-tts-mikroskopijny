@@ -4,6 +4,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -69,6 +70,22 @@ class Tests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.d = Path(tmp.name)
         fixture(self.d)
+
+    def test_sys_before_nccl_init(self):
+        env = dict(WORLD_SIZE="8", RANK="7", LOCAL_RANK="7", NCCL_P2P_LEVEL="PHB")
+        observed = []
+        with (
+            patch.dict(os.environ, env),
+            patch.object(sys, "argv", ["train", "--train", "t", "--validation", "v", "--output", "o"]),
+            patch("torch.cuda.set_device"),
+            patch(
+                "torch.distributed.init_process_group",
+                side_effect=lambda backend: observed.append((backend, os.environ["NCCL_P2P_LEVEL"])),
+            ),
+            patch("mikroskopijny.train.run"),
+        ):
+            main()
+        self.assertEqual(observed, [("nccl", "SYS")])
 
     def test_batch_resume(self):
         def plan(rank, start):
