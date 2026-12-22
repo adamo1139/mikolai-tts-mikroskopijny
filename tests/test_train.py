@@ -1,0 +1,205 @@
+"""Small CPU integration tests, no model downloads or private data required."""
+
+import contextlib
+import hashlib
+import io
+import json
+import sys
+import tempfile
+import unittest
+import zlib
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+import soundfile as sf
+import torch
+
+from mikroskopijny.data import ACOUSTIC, FRONT, Batches, Corpus, collate
+from mikroskopijny.infer import load, speak
+from mikroskopijny.losses import SpectralLoss, acoustic_step
+from mikroskopijny.model import Config, TinyTTS, count_params
+from mikroskopijny.packed import ENTRY, Pack
+from mikroskopijny.text import PHONE_IDS, phonemize
+from mikroskopijny.train import main
+
+
+def fixture(d):
+    (d / "annotations.json").write_text(
+        json.dumps(dict(complete=True, acoustic_root=str(d), fingerprint="test"))
+    )
+    for name, texts in (
+        ("train", ["Wypad na plażę.", "Morze.", "Cześć!", "Raz, dwa."]),
+        ("val", ["Polska mowa."]),
+    ):
+        with (d / f"{name}.jsonl").open("w") as f:
+            for i, text in enumerate(texts):
+                key = f"{name}{i}"
+                phones = phonemize(text)
+                durations = [3 if t in PHONE_IDS else 0 for t in phones.ids]
+                n = sum(durations)
+                wave = (0.1 * np.sin(np.arange(n * 256 - 17) * 2 * np.pi * 200 / 24000)).astype("f4")
+                sf.write(d / f"{key}.wav", wave, 24000, subtype="FLOAT")
+                pro = np.zeros((n, 3), "f2")
+                pro[2:-2, 1] = 1
+                np.save(d / f"{key}.npy", pro)
+                record = dict(
+                    id=key,
+                    frames=n,
+                    speaker="test",
+                    tokens=phones.ids,
+                    stress=phones.stress,
+                    durations=durations,
+                    acoustic=ACOUSTIC,
+                    frontend=FRONT,
+                    annotation="test",
+                    audio_path=str(d / f"{key}.wav"),
+                    path=key + ".npy",
+                )
+                print(json.dumps(record), file=f)
+
+
+class Tests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        torch.set_num_threads(1)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.d = Path(tmp.name)
+        fixture(self.d)
+
+    def test_batch_resume(self):
+        def plan(rank, start):
+            return list(Batches(np.arange(13), 2, rank, 2, 998, start, 11))
+
+        both = [plan(rank, 0) for rank in [0, 1]]
+        for x, y in zip(*both):
+            self.assertEqual(len(set(x + y)), 4)
+        self.assertEqual(both[1][5:], plan(1, 5))
+
+    def test_gradients(self):
+        c = Config()
+        m = TinyTTS(c)
+        self.assertEqual(count_params(m), 98966)
+        data = Corpus(self.d / "train.jsonl")
+        batch = collate([data[0], data[1]])
+        self.assertTrue((batch["dur"] == 0).any())
+        loss, stats, fake, real = acoustic_step(
+            m, m, batch, SpectralLoss(c), torch.device("cpu"), 128, False
+        )
+        self.assertEqual(real.shape, fake.shape)
+        self.assertTrue(torch.isfinite(loss))
+        loss.backward()
+        for name, p in m.named_parameters():
+            self.assertIsNotNone(p.grad, name)
+            self.assertTrue(torch.isfinite(p.grad).all(), name)
+        self.assertGreater(m.dsp.fir.grad.norm(), 0)
+        self.assertGreater(m.emb.weight.grad.norm(), 0)
+
+    def test_bad_labels(self):
+        path = self.d / "train.jsonl"
+        row = json.loads(path.read_text().splitlines()[0])
+        row["durations"][1] = 0
+        path.write_text(json.dumps(row))
+        with self.assertRaisesRegex(ValueError, "durations"):
+            Corpus(path)[0]
+
+    def test_packed_fallback(self):
+        ds = Corpus(self.d / "train.jsonl")
+        data = bytearray()
+        idx = bytearray()
+        for i in range(len(ds)):
+            row = ds.row(i)
+            record = np.asarray([row[k] for k in ("tokens", "stress", "durations")], "<i8").tobytes()
+            record += np.load(self.d / row["path"]).tobytes() + ds[i]["wave"].numpy().tobytes()
+            idx += ENTRY.pack(
+                len(data),
+                len(record),
+                row["frames"],
+                len(row["tokens"]),
+                0,
+                2,
+                0,
+                0,
+                0,
+                0,
+                0,
+                zlib.crc32(record),
+            )
+            data += record
+        (self.d / "records.bin").write_bytes(data)
+        (self.d / "index.bin").write_bytes(idx)
+        source = dict(format=1, manifest=ds.digest, annotation="test", count=len(ds))
+        meta = dict(
+            source=source,
+            complete=True,
+            written=len(ds),
+            size=len(data),
+            index_sha256=hashlib.sha256(idx).hexdigest(),
+        )
+        (self.d / "pack.json").write_text(json.dumps(meta))
+        plan = Batches(ds.lengths, 2, 0, 1, 7, 0, 5)
+        items = list(Pack(self.d, ds).batches(plan, torch.device("cpu"), 6))
+        self.assertEqual(len(items), 5)
+        for batch, indices in zip(items, plan):
+            torch.testing.assert_close(batch["wave"], collate([ds[i] for i in indices])["wave"])
+        data[-1] ^= 1
+        (self.d / "records.bin").write_bytes(data)
+        with self.assertRaisesRegex(ValueError, "bad packed"):
+            Pack(self.d, ds).read(3)
+
+    def test_training_resume(self):
+        d = self.d
+
+        def run(out, *args):
+            cli = [
+                "train",
+                "--device",
+                "cpu",
+                "--train",
+                str(d / "train.jsonl"),
+                "--validation",
+                str(d / "val.jsonl"),
+                "--output",
+                str(d / out),
+                "--batch-size",
+                "2",
+                "--steps",
+                "4",
+                "--warmup",
+                "1",
+                "--gan-start",
+                "2",
+                "--save-every",
+                "3",
+                "--keep-every",
+                "3",
+                "--sample-every",
+                "4",
+                "--workers",
+                "0",
+                *args,
+            ]
+            with patch.object(sys, "argv", cli), contextlib.redirect_stdout(io.StringIO()):
+                main()
+            return torch.load(d / out / "last.pt", map_location="cpu", weights_only=True)
+
+        a = run("a")
+        b = run("b", "--resume", str(d / "a/step-00000003.pt"))
+        for key in ("model", "ema", "critics", "optimizer", "critic_optimizer"):
+            torch.testing.assert_close(a[key], b[key], atol=0, rtol=0)
+        self.assertEqual(b["step"], 4)
+        model = load(d / "b/inference.pt")
+        audio = speak(model, "Wypad na plażę.")
+        self.assertTrue(np.isfinite(audio).all())
+        self.assertGreater(np.max(np.abs(audio)), 0)
+        self.assertEqual(sf.info(d / "b/sample-00000004.wav").samplerate, 24000)
+        last = json.loads((d / "b/metrics.jsonl").read_text().splitlines()[-1])
+        self.assertGreater(last["audio_seconds_per_second"], last["crop_seconds_per_second"])
+        self.assertGreater(last["crop_seconds_per_second"], 0)
+        self.assertIn("val_mel", last)
+        self.assertIn("adversarial", last)
+        with self.assertRaises(FileExistsError):
+            run("a")

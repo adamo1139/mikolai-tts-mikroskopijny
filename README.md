@@ -1,0 +1,77 @@
+# MikołAI Mikroskopijny
+
+Polski syntezator mowy dla jednego głosu. Model do syntezy ma **98 966 parametrów** i generuje sygnał mono 24 kHz. Repozytorium zawiera kod treningu od zera, walidacji, eksportu i syntezy na CPU. Dane i wytrenowane głosy trzeba dostarczyć oddzielnie.
+
+Architektura bazuje na [AuroraTTS-100K](https://huggingface.co/AuroraAI-Research/AuroraTTS-100K). Polski moduł wymowy i format adnotacji pochodzą z [MikołAI Tyci](https://github.com/adamo1139/mikolai-tts-tyci). Trening korzysta bezpośrednio z wyrównanych nagrań. Ten wariant nie wymaga nauczyciela Piper i nie obsługuje wag sanoTTS.
+
+## Instalacja i test na CPU
+
+Wymagany jest Python 3.11 lub nowszy. Do treningu na GPU wybierz wersję PyTorch z obsługą CUDA.
+
+```bash
+git clone https://github.com/adamo1139/mikolai-tts-mikroskopijny.git
+cd mikolai-tts-mikroskopijny
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e '.[pack]'
+OMP_NUM_THREADS=1 python -m unittest discover -s tests -v
+```
+
+Testy tworzą tymczasowy zbiór syntetyczny. Sprawdzają gradienty, podział batchy między procesy, odczyt PCM z pakietu, trening z GAN, wznowienie oraz eksport do WAV. Krótki test sprawdza poprawność działania kodu. Jakość mowy i RTF na docelowym CPU wymagają osobnego pomiaru po treningu.
+
+## Dane
+
+Użyj dwóch rozłącznych manifestów JSONL przygotowanych przez Tyci dla jednego mówcy. Obok każdego manifestu musi być `annotations.json` z polami `complete` ustawionym na `true`, `fingerprint` i `acoustic_root`. Opcja `--acoustic-root` pozwala zmienić katalog cech po przeniesieniu danych.
+
+- Każdy wiersz zawiera `id`, `speaker`, `frontend`, `acoustic`, `annotation`, `frames`, `tokens`, `stress`, `durations` i `path`. Suma długości tokenów musi być równa liczbie ramek. Jedna ramka odpowiada 256 próbkom.
+- W wersji kompaktowej `path` prowadzi do macierzy NumPy o wymiarach `frames × 3` z logarytmem F0 względem 200 Hz, flagą dźwięczności i energią. Pole `audio_path` wskazuje nagranie. Można też użyć plików PyTorch zawierających `wave` i `prosody`.
+- Opcjonalny `--pack` przyjmuje gotowy pakiet treningowy Tyci v1 z plikami `pack.json`, `index.bin` i `records.bin`. Walidacja zawsze czyta osobne pliki. Zachowaj nagrania i cechy walidacyjne.
+- Przy pierwszym uruchomieniu proces 0 indeksuje manifesty w katalogu wyników. Odczyt pakietu sprawdza zgodność manifestu, sumę SHA-256 indeksu i CRC odczytywanych rekordów.
+
+## Trening na ośmiu GPU
+
+Przykładowa konfiguracja startowa dla istniejącego środowiska Tyci i jego katalogów danych. Na GPU odczyt pakietu wymaga CuPy oraz `opus_gpu` z funkcją `opus_gpu._cuda.decode_group`. Na CPU pakiet obsługuje PyAV z libopus. Żeby trenować bez pakietu, pomiń `--pack` i `--opus-batch-size`. Wtedy `--workers` określa liczbę procesów wczytujących dane na każdą kartę.
+
+```bash
+source ../trening/.venv/bin/activate
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+export PYTHONUNBUFFERED=1
+ann=../dane/tyci_full_annotations_v1
+out=../modele/mikolai_mikroskopijny_v1
+
+torchrun --standalone --nproc_per_node=8 --tee 3 --log-dir "${out}_logs" \
+  -m mikroskopijny.train \
+  --train "$ann/train.tyci100k.jsonl" \
+  --validation "$ann/validation.tyci100k.jsonl" \
+  --pack ../dane/tyci_full_pack_v1 --opus-batch-size 384 \
+  --output "$out" --device cuda --bf16 \
+  --steps 150000 --batch-size 6 --crop 128 --seed 42 \
+  --learning-rate 0.001 --min-lr 0.00002 --warmup 2000 --ema 0.999 \
+  --gan-start 90000 --critic-lr 0.0002 \
+  --log-every 50 --save-every 1000 --keep-every 10000 \
+  --sample-every 10000 --validation-batches 16
+```
+
+Batch globalny to 48 wypowiedzi. Każdy proces przygotowuje kolejne grupy po 384 nagrania, czyli 64 lokalne batche. Dekoder Opus na GPU przekazuje PCM do pamięci hosta, gdzie CPU zmienia częstotliwość próbkowania. DDP synchronizuje gradienty co krok. BF16 obejmuje część neuronową generatora. Syntezator i obliczenia widmowe pracują w FP32.
+
+Przy wznowieniu powtórz polecenie z dodatkowym argumentem `--resume "$out/last.pt"`. Zachowaj te same dane, tryb odczytu, liczbę procesów, batch na proces i seed. Opcja `--steps` określa docelowy numer kroku i koniec kosinusowego harmonogramu LR. Aby wrócić do starszego `step-*.pt`, wskaż go przez `--resume` i podaj nowy, pusty katalog wyników.
+
+## Co mierzy trening
+
+Model przewiduje czas trwania głosek, wysokość głosu, dźwięczność i obwiednie widmowe harmonicznych oraz szumu. Syntezator sumuje do 80 harmonicznych i dodaje filtrowany szum. W treningu i walidacji model korzysta z referencyjnych czasów trwania oraz wysokości głosu dla tokenów, a syntezator z referencyjnego F0 i dźwięczności. Odsłuch z tekstu korzysta wyłącznie z predykcji modelu.
+
+- Funkcja straty obejmuje czas trwania, wysokość głosu, dźwięczność, STFT dla czterech rozmiarów okna i log-mel. Od kroku 90 000 dochodzą trzy dyskryminatory widmowe z LS-GAN i dopasowaniem cech. Ustaw `--gan-start 0`, aby wyłączyć GAN.
+- `metrics.jsonl` i konsola pokazują średnie z okna. `audio_seconds_per_second` liczy pełne długości wypowiedzi na wszystkich kartach, a `crop_seconds_per_second` tylko fragmenty objęte stratą widmową. Przy 128 ramkach to maksymalnie 1,365 s na nagranie. Oba pomiary pomijają zapis i walidację.
+- `last.pt` zawiera stan treningu, w tym optymalizatory i EMA. `inference.pt` zawiera wagi EMA oraz metadane. `sample-*.wav` pozwala śledzić jakość samodzielnej syntezy. Tekst próbki można zmienić przez `--prompt`.
+
+## Synteza na CPU
+
+```bash
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m mikroskopijny.infer \
+  --model "$out/inference.pt" \
+  --text "Wypad na plażę. Na plaży są same parawany, bez ludzi. Morze jest bardzo niespokojne i fale są ogromne." \
+  --speed 1 --seed 42 --output odsluch.wav
+```
+
+Kod jest dostępny na licencji [Apache 2.0](LICENSE). Źródła i zakres adaptacji opisują [NOTICE](NOTICE) oraz [NOTICE.tyci](NOTICE.tyci).

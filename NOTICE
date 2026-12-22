@@ -1,0 +1,12 @@
+MikołAI Mikroskopijny
+
+The neural network and synthesizer in src/mikroskopijny/model.py are adapted from
+AuroraAI-Research/AuroraTTS-100K, Apache License 2.0
+https://huggingface.co/AuroraAI-Research/AuroraTTS-100K/blob/27a71f00bfd7e3b9d4795a2ffc524d597289b07c/modeling_auroratts.py
+Changes include Polish stress conditioning, silent punctuation, 24 kHz audio,
+pitch normalization, wider scalar predictors and a standalone inference path.
+
+The Polish phonemizer wymowa and tokenization in text.py come from
+https://github.com/adamo1139/mikolai-tts-tyci/tree/7296763199dc36afcd82ec1fc3bc64b65b0aeb6e
+(Apache License 2.0). See NOTICE.tyci for upstream notices. No pretrained
+weights, voice recordings or training datasets are part of this repository.

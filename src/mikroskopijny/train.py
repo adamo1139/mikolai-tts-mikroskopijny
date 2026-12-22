@@ -1,0 +1,334 @@
+"""Train MikołAI Mikroskopijny from Tyci annotations, on CPU or with torchrun."""
+
+import argparse
+import json
+import math
+import os
+import time
+from copy import deepcopy
+from dataclasses import asdict
+from pathlib import Path
+
+import soundfile as sf
+import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel
+from torch.utils.data import DataLoader
+
+from .data import Batches, Corpus, collate
+from .infer import speak
+from .losses import Critics, SpectralLoss, acoustic_step, adversarial, discriminator
+from .model import Config, TinyTTS, count_params
+from .packed import Pack
+from .text import frontend_fingerprint
+
+
+def parse():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--train", type=Path, required=True)
+    p.add_argument("--validation", type=Path, required=True)
+    p.add_argument("--acoustic-root", type=Path)
+    p.add_argument("--pack", type=Path, help="Tyci v1 train pack, validated against --train")
+    p.add_argument("--opus-batch-size", type=int, default=256)
+    p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--resume", type=Path)
+    p.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    p.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--steps", type=int, default=150000)
+    p.add_argument("--batch-size", type=int, default=6, help="utterances per process")
+    p.add_argument("--workers", type=int, default=2)
+    p.add_argument("--crop", type=int, default=128)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--learning-rate", type=float, default=1e-3)
+    p.add_argument("--min-lr", type=float, default=2e-5)
+    p.add_argument("--warmup", type=int, default=2000)
+    p.add_argument("--gan-start", type=int, default=90000, help="first adversarial step, 0 to disable")
+    p.add_argument("--critic-lr", type=float, default=2e-4)
+    p.add_argument("--ema", type=float, default=0.999)
+    p.add_argument("--log-every", type=int, default=50)
+    p.add_argument("--save-every", type=int, default=1000)
+    p.add_argument("--keep-every", type=int, default=10000)
+    p.add_argument("--validation-batches", type=int, default=16)
+    p.add_argument("--sample-every", type=int, default=10000)
+    p.add_argument("--prompt", default="Wypad na plażę. Na plaży są same parawany, bez ludzi.")
+    a = p.parse_args()
+    if (
+        min(a.opus_batch_size, a.steps, a.batch_size, a.log_every, a.save_every, a.validation_batches) < 1
+        or a.crop < 4
+    ):
+        p.error("positive intervals, steps, batch size and crop >= 4 required")
+    if min(a.workers, a.seed, a.gan_start, a.warmup, a.keep_every, a.sample_every) < 0:
+        p.error("negative counts are invalid")
+    if not (0 < a.min_lr <= a.learning_rate and a.critic_lr > 0 and 0 <= a.ema < 1):
+        p.error("invalid learning rates or EMA")
+    return a
+
+
+def lr_at(a, step):
+    if step <= a.warmup:
+        return a.learning_rate * step / a.warmup
+    progress = (step - a.warmup) / max(1, a.steps - a.warmup)
+    return a.min_lr + (a.learning_rate - a.min_lr) * (1 + math.cos(math.pi * progress)) / 2
+
+
+def atomic_save(obj, path):
+    tmp = path.with_suffix(".pt.tmp")
+    torch.save(obj, tmp)
+    tmp.replace(path)
+
+
+def barrier():
+    if dist.is_initialized():
+        dist.barrier()
+
+
+def wrap(net, device):
+    if not dist.is_initialized():
+        return net
+    return DistributedDataParallel(
+        net,
+        device_ids=[device.index] if device.type == "cuda" else None,
+        broadcast_buffers=False,
+        gradient_as_bucket_view=True,
+    )
+
+
+@torch.inference_mode()
+def validate(net, valid, spectral, device, a):
+    loader = DataLoader(valid, batch_size=a.batch_size, collate_fn=collate)
+    total = 0
+    sums = {}
+    for i, b in enumerate(loader):
+        if i >= a.validation_batches:
+            break
+        _, stats, _, _ = acoustic_step(net, net, b, spectral, device, a.crop, False)
+        size = len(b["ids"])
+        total += size
+        for key, x in stats.items():
+            sums[key] = sums.get(key, 0.0) + size * x
+    result = {f"val_{k}": float(x) / total for k, x in sums.items()}
+    if not all(map(math.isfinite, result.values())):
+        raise RuntimeError("nonfinite validation")
+    return result
+
+
+def update(opt, module, loss):
+    opt.zero_grad(set_to_none=True)
+    loss.backward()
+    norm = torch.nn.utils.clip_grad_norm_(module.parameters(), 1.0, error_if_nonfinite=True)
+    if not torch.isfinite(loss.detach()).item():
+        raise FloatingPointError("nonfinite loss")
+    opt.step()
+    return norm
+
+
+def run(a, rank, world, device):
+    out = a.output
+    if rank == 0:
+        out.mkdir(exist_ok=True, parents=True)
+        if any(out.iterdir()) and not a.resume:
+            raise FileExistsError("choose a new --output or use --resume")
+        if a.resume and (out / "last.pt").exists() and a.resume.resolve() != (out / "last.pt").resolve():
+            raise ValueError("resume last.pt in place or use a new --output")
+    barrier()
+    # Write small offsets once on rank 0. Workers read just the current JSONL records.
+    if rank != 0:
+        barrier()
+    train = Corpus(a.train, a.acoustic_root, out)
+    valid = Corpus(a.validation, a.acoustic_root, out)
+    if rank == 0:
+        barrier()
+    if (
+        train.speaker != valid.speaker
+        or train.annotation != valid.annotation
+        or train.digest == valid.digest
+    ):
+        raise ValueError("expected separate train and validation splits of one speaker and annotation run")
+    amp = a.bf16 and device.type == "cuda"
+    if amp and not torch.cuda.is_bf16_supported():
+        raise ValueError("use --no-bf16 on this GPU")
+    identity = dict(
+        train=train.digest,
+        validation=valid.digest,
+        annotation=train.annotation,
+        speaker=train.speaker,
+        world=world,
+        batch_size=a.batch_size,
+        seed=a.seed,
+        packed=bool(a.pack),
+    )
+    cfg = Config()
+    torch.manual_seed(a.seed)
+    net = TinyTTS(cfg).to(device)
+    ema = deepcopy(net).eval().requires_grad_(False)
+    opt = torch.optim.AdamW(
+        [
+            dict(params=[p for p in net.parameters() if p.ndim >= 2], weight_decay=0.01),
+            dict(params=[p for p in net.parameters() if p.ndim < 2], weight_decay=0.0),
+        ],
+        lr=a.learning_rate,
+        betas=(0.9, 0.98),
+    )
+    # Keep optimizer state available across a pause in adversarial training.
+    state = torch.load(a.resume, map_location="cpu", weights_only=True) if a.resume else None
+    critics = critic_opt = ddp_critics = None
+    if a.gan_start or (state and state.get("critics") is not None):
+        critics = Critics().to(device)
+        critic_opt = torch.optim.AdamW(critics.parameters(), lr=a.critic_lr, betas=(0.8, 0.99))
+    start = 0
+    if state is not None:
+        if (
+            state["format"] != 1
+            or state["config"] != asdict(cfg)
+            or state["frontend"] != frontend_fingerprint()
+            or state.get("identity") != identity
+        ):
+            raise ValueError("incompatible resume data, global batch, model or seed")
+        start = state["step"]
+        if start >= a.steps:
+            raise ValueError(f"--steps must exceed checkpoint step {start}")
+        net.load_state_dict(state["model"])
+        ema.load_state_dict(state["ema"])
+        opt.load_state_dict(state["optimizer"])
+        if state["critics"] is not None:
+            critics.load_state_dict(state["critics"])
+            critic_opt.load_state_dict(state["critic_optimizer"])
+            for group in critic_opt.param_groups:
+                group["lr"] = a.critic_lr
+        del state
+    model = wrap(net, device)
+    if a.gan_start:
+        ddp_critics = wrap(critics, device)
+    spectral = SpectralLoss(cfg).to(device)
+    batches = Batches(train.lengths, a.batch_size, rank, world, a.seed, start, a.steps)
+    if a.pack:
+        loader = Pack(a.pack, train).batches(batches, device, a.opus_batch_size)
+    else:
+        loader = DataLoader(
+            train,
+            batch_sampler=batches,
+            collate_fn=collate,
+            num_workers=a.workers,
+            pin_memory=device.type == "cuda",
+            multiprocessing_context="spawn" if a.workers else None,
+        )
+    if rank == 0:
+        args = {k: str(v) if isinstance(v, Path) else v for k, v in vars(a).items()}
+        settings = dict(
+            model=asdict(cfg),
+            args=args,
+            identity=identity,
+            start_step=start,
+            parameters=count_params(net),
+            train_clips=len(train),
+            val_clips=len(valid),
+            bf16_active=amp,
+        )
+        (out / "config.json").write_text(json.dumps(settings, indent=2, ensure_ascii=False))
+        print(json.dumps(settings, ensure_ascii=False), flush=True)
+
+    sums = {}
+    reports = 0
+    tick = time.monotonic()
+    for step, b in enumerate(loader, start + 1):
+        # Per-step random crops and DSP noise restart independently of loader prefetch.
+        seed = a.seed + step * world + rank
+        torch.random.default_generator.manual_seed(seed)
+        if device.type == "cuda":
+            torch.cuda.manual_seed(seed)
+        lr = lr_at(a, step)
+        for group in opt.param_groups:
+            group["lr"] = lr
+        loss, stats, fake, real = acoustic_step(model, net, b, spectral, device, a.crop, amp)
+        if a.gan_start and step >= a.gan_start:
+            d = discriminator(ddp_critics(fake.detach(), real))
+            update(critic_opt, critics, d)
+            critics.requires_grad_(False)
+            adv, fm = adversarial(critics(fake, real))
+            critics.requires_grad_(True)
+            loss = loss + 0.5 * adv + 2 * fm
+            stats.update(discriminator=d, adversarial=adv, feature_matching=fm)
+        norm = update(opt, net, loss)
+        with torch.no_grad():
+            torch._foreach_lerp_(list(ema.parameters()), list(net.parameters()), 1.0 - a.ema)
+        stats.update(loss=loss, grad_norm=norm)
+        # Full phoneme/frame supervision and the shorter waveform crop have different costs.
+        stats["audio_seconds"] = loss.new_tensor(int(b["frames"].sum()) * cfg.hop / cfg.sr)
+        stats["crop_seconds"] = loss.new_tensor(real.numel() / cfg.sr)
+        for key, x in stats.items():
+            sums[key] = sums.get(key, 0.0) + x.detach()
+        reports += 1
+        save = (
+            step % a.save_every == 0 or step == a.steps or bool(a.keep_every and step % a.keep_every == 0)
+        )
+        sample = bool(a.sample_every and step % a.sample_every == 0)
+        if step % a.log_every and not save and not sample and step != a.gan_start - 1:
+            continue
+        values = torch.stack(list(sums.values()))
+        if world > 1:
+            dist.all_reduce(values)
+        report = dict(zip(sums, (values / (reports * world)).tolist()))
+        report.update(
+            step=step, learning_rate=round(lr, 10), steps_per_second=reports / (time.monotonic() - tick)
+        )
+        for name in ("audio_seconds", "crop_seconds"):
+            report[name + "_per_second"] = report.pop(name) * world * report["steps_per_second"]
+        if rank == 0:
+            if save:
+                export = dict(
+                    format=1,
+                    config=asdict(cfg),
+                    frontend=frontend_fingerprint(),
+                    step=step,
+                    ema=ema.state_dict(),
+                )
+                full = dict(
+                    **export,
+                    identity=identity,
+                    model=net.state_dict(),
+                    optimizer=opt.state_dict(),
+                    critics=critics.state_dict() if critics else None,
+                    critic_optimizer=critic_opt.state_dict() if critic_opt else None,
+                )
+                atomic_save(full, out / "last.pt")
+                atomic_save(export, out / "inference.pt")
+                if a.keep_every and step % a.keep_every == 0:
+                    atomic_save(full, out / f"step-{step:08d}.pt")
+                torch.manual_seed(a.seed)
+                report.update(validate(ema, valid, spectral, device, a))
+            if sample:
+                torch.manual_seed(a.seed)
+                sf.write(out / f"sample-{step:08d}.wav", speak(ema, a.prompt), cfg.sr)
+            line = json.dumps(
+                {k: round(v, 5) if k != "learning_rate" else v for k, v in report.items()},
+                allow_nan=False,
+            )
+            with (out / "metrics.jsonl").open("a") as log:
+                print(line, file=log)
+            print(line, flush=True)
+        if save or sample:
+            barrier()
+        sums.clear()
+        reports = 0
+        tick = time.monotonic()
+
+
+def main():
+    a = parse()
+    world = int(os.environ.get("WORLD_SIZE", 1))
+    rank = int(os.environ.get("RANK", 0))
+    device = torch.device("cpu")
+    if a.device == "cuda":
+        device = torch.device("cuda", int(os.environ.get("LOCAL_RANK", 0)))
+        torch.cuda.set_device(device)
+    if world > 1:
+        dist.init_process_group("nccl" if device.type == "cuda" else "gloo")
+    try:
+        run(a, rank, world, device)
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()
