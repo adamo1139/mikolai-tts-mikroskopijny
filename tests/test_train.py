@@ -10,7 +10,7 @@ import tempfile
 import unittest
 import zlib
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import soundfile as sf
@@ -22,7 +22,7 @@ from mikroskopijny.losses import SpectralLoss, acoustic_step
 from mikroskopijny.model import Config, TinyTTS, count_params
 from mikroskopijny.packed import ENTRY, Pack
 from mikroskopijny.text import PHONE_IDS, phonemize
-from mikroskopijny.train import main
+from mikroskopijny.train import lr_at, main, parse, wrap
 
 
 def fixture(d):
@@ -86,6 +86,73 @@ class Tests(unittest.TestCase):
         ):
             main()
         self.assertEqual(observed, [("nccl", "SYS")])
+
+    def test_explicit_ddp_placement(self):
+        # DDP with a device ID would also scatter the CPU-only lengths.
+        with (
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch("mikroskopijny.train.DistributedDataParallel") as ddp,
+        ):
+            wrap(TinyTTS(Config()))
+            self.assertIsNone(ddp.call_args.kwargs["device_ids"])
+
+    def test_learning_rate(self):
+        args = ["train", "--train", "t", "--validation", "v", "--output", "o"]
+        with patch.object(sys, "argv", args):
+            a = parse()
+        for step in (1, 2000, 90000, a.steps):
+            self.assertEqual(lr_at(a, step), 0.001)
+        with patch.object(sys, "argv", args + ["--lr-schedule", "cosine"]):
+            a = parse()
+        self.assertAlmostEqual(lr_at(a, 1), 0.001 / 2000)
+        self.assertAlmostEqual(lr_at(a, 2000), 0.001)
+        self.assertAlmostEqual(lr_at(a, a.steps), 0.00002)
+
+    def test_wandb(self):
+        out = self.d / "tracked"
+        args = [
+            "train",
+            "--device",
+            "cpu",
+            "--train",
+            str(self.d / "train.jsonl"),
+            "--validation",
+            str(self.d / "val.jsonl"),
+            "--output",
+            str(out),
+            "--batch-size",
+            "2",
+            "--workers",
+            "0",
+            "--gan-start",
+            "2",
+            "--sample-every",
+            "2",
+            "--wandb",
+            "mikolai",
+            "--wandb-name",
+            "test",
+        ]
+        sdk = MagicMock()
+        tracker = sdk.init.return_value.__enter__.return_value
+        tracker.id = "abc"
+        with patch.dict(sys.modules, wandb=sdk), contextlib.redirect_stdout(io.StringIO()):
+            with patch.object(sys, "argv", args + ["--steps", "1"]):
+                main()
+            self.assertIsNone(sdk.init.call_args.kwargs["id"])
+            self.assertNotIn("critic_learning_rate", tracker.log.call_args.args[0])
+            with patch.object(sys, "argv", args + ["--steps", "2", "--resume", str(out / "last.pt")]):
+                main()
+        self.assertEqual(sdk.init.call_args.kwargs["id"], "abc")
+        self.assertEqual(sdk.init.call_args.kwargs["resume"], "allow")
+        self.assertEqual(tracker.log.call_count, 2)
+        report = tracker.log.call_args.args[0]
+        self.assertEqual(report["step"], 2)
+        self.assertEqual(report["learning_rate"], 0.001)
+        self.assertEqual(report["critic_learning_rate"], 0.0002)
+        self.assertIn("val_mel", report)
+        self.assertIs(report["odsluch"], sdk.Audio.return_value)
+        self.assertEqual(sdk.init.return_value.__exit__.call_count, 2)
 
     def test_batch_resume(self):
         def plan(rank, start):
@@ -185,8 +252,8 @@ class Tests(unittest.TestCase):
                 "2",
                 "--steps",
                 "4",
-                "--warmup",
-                "1",
+                "--lr-schedule",
+                "constant",
                 "--gan-start",
                 "2",
                 "--save-every",

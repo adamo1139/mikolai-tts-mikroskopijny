@@ -19,3 +19,4 @@ extend-exclude = ["src/mikroskopijny/wymowa"]
 
 [project.optional-dependencies]
 pack = ["av>=14"]
+wandb = ["wandb>=0.19"]

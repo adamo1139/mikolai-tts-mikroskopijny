@@ -50,17 +50,26 @@ torchrun --standalone --nproc_per_node=8 --tee 3 --log-dir "${out}_logs" \
   --pack ../dane/tyci_full_pack_v1 --opus-batch-size 384 \
   --output "$out" --device cuda --bf16 \
   --steps 150000 --batch-size 6 --crop 128 --seed 42 \
-  --learning-rate 0.001 --min-lr 0.00002 --warmup 2000 --ema 0.999 \
+  --learning-rate 0.001 --lr-schedule constant --ema 0.999 \
   --gan-start 90000 --critic-lr 0.0002 \
   --log-every 50 --save-every 1000 --keep-every 10000 \
-  --sample-every 10000 --validation-batches 16
+  --sample-every 10000 --validation-batches 16 \
+  --wandb mikolai --wandb-name "$(basename "$out")"
 ```
 
 Batch globalny to 48 wypowiedzi. Każdy proces przygotowuje kolejne grupy po 384 nagrania, czyli 64 lokalne batche. Dekoder Opus na GPU przekazuje PCM do pamięci hosta, gdzie CPU zmienia częstotliwość próbkowania. DDP synchronizuje gradienty co krok. BF16 obejmuje część neuronową generatora. Syntezator i obliczenia widmowe pracują w FP32.
 
 Przy treningu na wielu GPU trener zawsze ustawia `NCCL_P2P_LEVEL=SYS` przed inicjalizacją NCCL, także przy wznowieniu. Pozwala to na P2P między węzłami NUMA. Ustawienia `NCCL_SHM_DISABLE=1` i `NCCL_CUMEM_HOST_ENABLE=0` w przykładzie służą do obejścia problemu z pamięcią współdzieloną na tej maszynie. Na innych maszynach można je pominąć.
 
-Przy wznowieniu powtórz polecenie z dodatkowym argumentem `--resume "$out/last.pt"`. Zachowaj te same dane, tryb odczytu, liczbę procesów, batch na proces i seed. Opcja `--steps` określa docelowy numer kroku i koniec kosinusowego harmonogramu LR. Aby wrócić do starszego `step-*.pt`, wskaż go przez `--resume` i podaj nowy, pusty katalog wyników.
+Przy wznowieniu powtórz polecenie z dodatkowym argumentem `--resume "$out/last.pt"`. Zachowaj te same dane, tryb odczytu, liczbę procesów, batch na proces i seed. Opcja `--steps` określa docelowy numer kroku. Aby wrócić do starszego `step-*.pt`, wskaż go przez `--resume` i podaj nowy, pusty katalog wyników.
+
+## Learning rate i W&B
+
+Generator domyślnie używa stałego LR 0,001 od pierwszego kroku, również po wznowieniu. Dyskryminatory od chwili włączenia GAN mają stały LR 0,0002. Poprzedni harmonogram można wybrać przez `--lr-schedule cosine --warmup 2000 --min-lr 0.00002`.
+
+Przykład na osiem GPU wymaga W&B. Jeśli brakuje pakietu, zainstaluj go przez `python -m pip install -e '.[wandb]'` i zaloguj się przez `wandb login`. Pomiń `--wandb` i `--wandb-name`, aby trenować bez tej integracji.
+
+Tylko proces 0 loguje konfigurację, metryki z całej grupy, wyniki walidacji i wygenerowane próbki WAV do projektu podanego przez `--wandb`. Oś wykresów odpowiada krokom treningu. Wznowienie z `last.pt` w tym samym katalogu i projekcie używa ID z `wandb_run.json`. Nowy katalog tworzy osobny przebieg. Do lokalnych testów bez wysyłania danych ustaw `WANDB_MODE=offline`.
 
 ## Co mierzy trening
 

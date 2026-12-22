@@ -5,6 +5,7 @@ import json
 import math
 import os
 import time
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
@@ -40,8 +41,9 @@ def parse():
     p.add_argument("--crop", type=int, default=128)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--learning-rate", type=float, default=1e-3)
-    p.add_argument("--min-lr", type=float, default=2e-5)
-    p.add_argument("--warmup", type=int, default=2000)
+    p.add_argument("--lr-schedule", choices=("constant", "cosine"), default="constant")
+    p.add_argument("--min-lr", type=float, help="cosine only, default 2e-5")
+    p.add_argument("--warmup", type=int, help="cosine only, default 2000")
     p.add_argument("--gan-start", type=int, default=90000, help="first adversarial step, 0 to disable")
     p.add_argument("--critic-lr", type=float, default=2e-4)
     p.add_argument("--ema", type=float, default=0.999)
@@ -51,7 +53,21 @@ def parse():
     p.add_argument("--validation-batches", type=int, default=16)
     p.add_argument("--sample-every", type=int, default=10000)
     p.add_argument("--prompt", default="Wypad na plażę. Na plaży są same parawany, bez ludzi.")
+    p.add_argument("--wandb", metavar="PROJECT", help="Log metrics and generated samples from rank 0")
+    p.add_argument("--wandb-name", help="W&B run name (default: output directory name)")
     a = p.parse_args()
+    if a.wandb_name and not a.wandb:
+        p.error("--wandb-name requires --wandb PROJECT")
+    if a.lr_schedule == "constant":
+        if a.warmup or a.min_lr is not None:
+            p.error("remove --warmup and --min-lr for constant LR or use --lr-schedule cosine")
+        a.warmup = 0
+        a.min_lr = a.learning_rate
+    else:
+        if a.warmup is None:
+            a.warmup = 2000
+        if a.min_lr is None:
+            a.min_lr = 2e-5
     if (
         min(a.opus_batch_size, a.steps, a.batch_size, a.log_every, a.save_every, a.validation_batches) < 1
         or a.crop < 4
@@ -65,6 +81,8 @@ def parse():
 
 
 def lr_at(a, step):
+    if a.lr_schedule == "constant":
+        return a.learning_rate
     if step <= a.warmup:
         return a.learning_rate * step / a.warmup
     progress = (step - a.warmup) / max(1, a.steps - a.warmup)
@@ -82,12 +100,14 @@ def barrier():
         dist.barrier()
 
 
-def wrap(net, device):
+def wrap(net):
     if not dist.is_initialized():
         return net
     return DistributedDataParallel(
         net,
-        device_ids=[device.index] if device.type == "cuda" else None,
+        # acoustic_step places inputs explicitly. Moving every tensor here
+        # would move GRU sequence lengths off the CPU on each CUDA rank.
+        device_ids=None,
         broadcast_buffers=False,
         gradient_as_bucket_view=True,
     )
@@ -122,7 +142,35 @@ def update(opt, module, loss):
     return norm
 
 
-def run(a, rank, world, device):
+def start_wandb(a, settings, resources):
+    import wandb
+
+    # Only an in-place resume continues the previous history. Branches get a fresh ID.
+    path = a.output / "wandb_run.json"
+    previous = None
+    if a.resume and a.resume.resolve() == (a.output / "last.pt").resolve() and path.exists():
+        saved = json.loads(path.read_text())
+        if saved["project"] == a.wandb:
+            previous = saved["id"]
+    tracker = resources.enter_context(
+        wandb.init(
+            project=a.wandb,
+            name=a.wandb_name or a.output.name,
+            dir=str(a.output.resolve()),
+            id=previous,
+            resume="allow" if previous else None,
+            config=settings,
+        )
+    )
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(dict(id=tracker.id, project=a.wandb)))
+    tmp.replace(path)
+    tracker.define_metric("step")
+    tracker.define_metric("*", step_metric="step")
+    return tracker
+
+
+def run(a, rank, world, device, resources):
     out = a.output
     if rank == 0:
         out.mkdir(exist_ok=True, parents=True)
@@ -196,9 +244,9 @@ def run(a, rank, world, device):
             for group in critic_opt.param_groups:
                 group["lr"] = a.critic_lr
         del state
-    model = wrap(net, device)
+    model = wrap(net)
     if a.gan_start:
-        ddp_critics = wrap(critics, device)
+        ddp_critics = wrap(critics)
     spectral = SpectralLoss(cfg).to(device)
     batches = Batches(train.lengths, a.batch_size, rank, world, a.seed, start, a.steps)
     if a.pack:
@@ -212,6 +260,7 @@ def run(a, rank, world, device):
             pin_memory=device.type == "cuda",
             multiprocessing_context="spawn" if a.workers else None,
         )
+    tracker = None
     if rank == 0:
         args = {k: str(v) if isinstance(v, Path) else v for k, v in vars(a).items()}
         settings = dict(
@@ -226,6 +275,8 @@ def run(a, rank, world, device):
         )
         (out / "config.json").write_text(json.dumps(settings, indent=2, ensure_ascii=False))
         print(json.dumps(settings, ensure_ascii=False), flush=True)
+        if a.wandb:
+            tracker = start_wandb(a, settings, resources)
 
     sums = {}
     reports = 0
@@ -271,6 +322,8 @@ def run(a, rank, world, device):
         report.update(
             step=step, learning_rate=round(lr, 10), steps_per_second=reports / (time.monotonic() - tick)
         )
+        if "discriminator" in report:
+            report["critic_learning_rate"] = critic_opt.param_groups[0]["lr"]
         for name in ("audio_seconds", "crop_seconds"):
             report[name + "_per_second"] = report.pop(name) * world * report["steps_per_second"]
         if rank == 0:
@@ -298,14 +351,21 @@ def run(a, rank, world, device):
                 report.update(validate(ema, valid, spectral, device, a))
             if sample:
                 torch.manual_seed(a.seed)
-                sf.write(out / f"sample-{step:08d}.wav", speak(ema, a.prompt), cfg.sr)
+                sample_path = out / f"sample-{step:08d}.wav"
+                sf.write(sample_path, speak(ema, a.prompt), cfg.sr)
             line = json.dumps(
-                {k: round(v, 5) if k != "learning_rate" else v for k, v in report.items()},
+                {k: round(v, 5) if not k.endswith("learning_rate") else v for k, v in report.items()},
                 allow_nan=False,
             )
             with (out / "metrics.jsonl").open("a") as log:
                 print(line, file=log)
             print(line, flush=True)
+            if tracker is not None:
+                if sample:
+                    import wandb
+
+                    report["odsluch"] = wandb.Audio(str(sample_path), caption=a.prompt)
+                tracker.log(report)
         if save or sample:
             barrier()
         sums.clear()
@@ -329,7 +389,8 @@ def main():
     if world > 1:
         dist.init_process_group("nccl" if device.type == "cuda" else "gloo")
     try:
-        run(a, rank, world, device)
+        with ExitStack() as resources:
+            run(a, rank, world, device, resources)
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
