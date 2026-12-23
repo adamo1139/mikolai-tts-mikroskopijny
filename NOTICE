@@ -13,3 +13,8 @@ weights, voice recordings or training datasets are part of this repository.
 
 The PCM crop kernel in src/mikroskopijny/crop.py adapts the 41-tap decimator
 from mikolai-tts-tyci (same revision as above) to random training segments.
+
+The band-limited pulse generator in src/mikroskopijny/pulse.py is adapted
+from tiny-voca, Copyright 2026 Muhammed Nazeem, Apache License 2.0, via
+https://github.com/adamo1139/mikolai-tts-tyci/blob/7296763199dc36afcd82ec1fc3bc64b65b0aeb6e/src/tiny_voca/model.py
+It uses a 0.475 cutoff and shares a spectral synthesis grid with the noise path.

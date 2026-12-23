@@ -2,7 +2,6 @@
 
 import argparse
 import json
-from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
@@ -24,7 +23,10 @@ def load(path):
         if state["model_type"] != "mikroskopijny":
             raise ValueError("unexpected model_type")
         state["config"]["dec_dil"] = tuple(state["config"]["dec_dil"])
-        if state["config"] != asdict(Config()):
+        if state["config"] not in [
+            Config().to_dict(),
+            *(Config(synth="pulse", fir_taps=k).to_dict() for k in (65, 129, 257, 513)),
+        ]:
             raise ValueError("unsupported model configuration")
         weights = load_file(path / "model.safetensors", device="cpu")
     else:

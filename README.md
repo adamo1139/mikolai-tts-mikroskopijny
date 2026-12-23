@@ -1,6 +1,6 @@
 # MikołAI Mikroskopijny
 
-Polski syntezator mowy dla jednego głosu. Model do syntezy ma **98 966 parametrów** i generuje sygnał mono 24 kHz. Repozytorium zawiera kod treningu od zera, walidacji, eksportu i syntezy na CPU. Dane i wytrenowane głosy trzeba dostarczyć oddzielnie.
+Polski syntezator mowy dla jednego głosu. Wersja 0.1 ma **98 966 parametrów**, a eksperymentalna 0.2 z filtrem FIR 129 ma **98 950**. Obie generują sygnał mono 24 kHz. Repozytorium zawiera kod treningu, walidacji, eksportu i syntezy na CPU. Dane i wytrenowane głosy trzeba dostarczyć oddzielnie.
 
 Architektura bazuje na [AuroraTTS-100K](https://huggingface.co/AuroraAI-Research/AuroraTTS-100K). Polski moduł wymowy i format adnotacji pochodzą z [MikołAI Tyci](https://github.com/adamo1139/mikolai-tts-tyci). Trening korzysta bezpośrednio z wyrównanych nagrań. Ten wariant nie wymaga nauczyciela Piper i nie obsługuje wag sanoTTS.
 
@@ -69,6 +69,28 @@ Przy treningu na wielu GPU trener zawsze ustawia `NCCL_P2P_LEVEL=SYS` przed inic
 Przy wznowieniu powtórz polecenie z dodatkowym argumentem `--resume "$out/last.pt"`. Zachowaj te same dane, tryb odczytu, liczbę procesów, batch na proces i seed. Opcja `--steps` określa docelowy numer kroku. Aby wrócić do starszego `step-*.pt`, wskaż go przez `--resume` i podaj nowy, pusty katalog wyników.
 
 Aby zmienić limity batcha przy wznowieniu, dodaj jednorazowo `--reset-sampler`. Wagi, EMA, optymalizatory i numer kroku pozostają zachowane. Kolejność przykładów rozpoczyna się od nowej pierwszej epoki, więc część danych może się powtórzyć. Aby wznowić stary trening bez zmiany kolejności, użyj `--batch-size 6 --batch-frames 0`.
+
+## Dotrenowanie wersji 0.2 z PulseMel
+
+PulseMel zastępuje sumowanie osobnych harmonicznych ciągiem impulsów o ograniczonym paśmie. Impulsy i szum są filtrowane na wspólnej siatce STFT. Po jednej odwrotnej transformacji sygnał przechodzi przez uczony FIR. W samym syntezatorze każdy współczynnik FIR to jeden parametr.
+
+Skrypt dla ośmiu GPU aktywuje środowisko Tyci i używa ścieżek do danych oraz checkpointu zdefiniowanych na początku pliku. Aby rozpocząć nowy eksperyment, uruchom
+
+```bash
+FIR_TAPS=129 bash scripts/finetune_hybrid.sh
+```
+
+Opcja `--init-hybrid` pobiera wagi EMA z pojedynczego checkpointu treningowego 0.1. Zachowuje numer kroku i pozycję samplera. Pomija 80 przesunięć fazowych i rozszerza wyuczony FIR 65 zerami po obu stronach. Do wyboru są długości 65, 129, 257 i 513. Nowe współczynniki zaczynają wpływać na dźwięk dopiero po aktualizacji wag.
+
+Skrypt dotrenowuje cały generator od kroku 150 001 do 180 000 ze stałym LR 0,0002. Optymalizatory i dyskryminatory zaczynają od nowa. Po 3000 krokach włącza się GAN z LR dyskryminatorów 0,0001. Aby wznowić ten sam eksperyment, przekaż skryptowi katalog wypisany przy starcie jako jedyny argument. Trener odczyta długość filtra i stan optymalizatorów z `last.pt`.
+
+Po zakończeniu treningu ustaw `out` na katalog tego eksperymentu. Poniższe polecenie przygotowuje lokalną paczkę z pojedynczą EMA, kartą modelu i próbkami do odsłuchu.
+
+```bash
+source ../trening/.venv/bin/activate
+PYTHONPATH="$PWD/src" python -m mikroskopijny.release \
+  --run "$out" --hybrid-step 180000 --output ../syntezy/mikroskopijny_180k
+```
 
 ## Learning rate i W&B
 

@@ -3,7 +3,6 @@
 import json
 import tempfile
 import unittest
-from dataclasses import asdict
 from importlib.util import find_spec
 from pathlib import Path
 from unittest.mock import patch
@@ -31,7 +30,7 @@ class ReleaseTests(unittest.TestCase):
         torch.manual_seed(7)
         self.state = dict(
             format=1,
-            config=asdict(Config()),
+            config=Config().to_dict(),
             identity=self.identity,
             frontend=frontend_fingerprint(),
             ema=TinyTTS(Config()).state_dict(),
@@ -98,6 +97,27 @@ class ReleaseTests(unittest.TestCase):
         (public / "config.json").write_text(json.dumps(config))
         with self.assertRaisesRegex(ValueError, "frontend"):
             load(public)
+
+    def test_pulse_export(self):
+        from mikroskopijny.release import prepare
+
+        cfg = Config(synth="pulse", fir_taps=129)
+        settings = self.run_dir / "config.json"
+        settings.write_text(json.dumps({**json.loads(settings.read_text()), "model": cfg.to_dict()}))
+        self.state.update(config=cfg.to_dict(), ema=TinyTTS(cfg).state_dict(), hybrid_from=150000)
+        self.save(180000, "last.pt")
+        prepare(self.run_dir, self.dest, [180000], "test/hybrid", "a" * 40, hybrid=True)
+        public = self.dest / "hf"
+        self.assertEqual(load(public).cfg, cfg)
+        card = (public / "README.md").read_text()
+        self.assertIn("PulseMel", card)
+        self.assertIn("98 950", card)
+        self.assertIn("180 000", card)
+        self.assertNotIn("WSM", card)
+        self.assertEqual(
+            (self.dest / "porownanie/export.wav").read_bytes(),
+            (self.dest / "porownanie/ema-180000.wav").read_bytes(),
+        )
 
     def test_reject_incomplete_or_incompatible_merge(self):
         self.save(120000, "step-00120000.pt")

@@ -320,3 +320,18 @@ class Tests(unittest.TestCase):
         self.assertEqual(next(iter(changed["optimizer"]["state"].values()))["step"], 4)
         with self.assertRaises(FileExistsError):
             run("a")
+
+        source = d / "a/last.pt"
+        hybrid = run("hybrid", "--init-hybrid", str(source), "--steps", "6", "--fir-taps", "129")
+        self.assertEqual(hybrid["step"], 6)
+        self.assertEqual(hybrid["config"]["synth"], "pulse")
+        self.assertNotIn("dsp.theta", hybrid["model"])
+        self.assertEqual(hybrid["model"]["dsp.fir"].numel(), 129)
+        self.assertEqual(next(iter(hybrid["optimizer"]["state"].values()))["step"], 2)
+        hybrid_model = load(d / "hybrid/inference.pt")
+        self.assertEqual(count_params(hybrid_model), 98950)
+        self.assertTrue(np.isfinite(speak(hybrid_model, "Wypad na plażę.")).all())
+        run("branch", "--init-hybrid", str(source), "--steps", "5", "--fir-taps", "129")
+        resumed = run("branch", "--resume", str(d / "branch/last.pt"), "--steps", "6")
+        for key in ("model", "ema", "optimizer", "critics", "critic_optimizer"):
+            torch.testing.assert_close(hybrid[key], resumed[key], atol=0, rtol=0)

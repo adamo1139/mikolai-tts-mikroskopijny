@@ -5,12 +5,13 @@ separate synthesis for short training segments. No HF runtime dependency.
 """
 
 import math
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .pulse import PulseMel
 from .text import PHONE_IDS, SYMBOLS
 
 
@@ -36,6 +37,20 @@ class Config:
     fir_taps: int = 65
     f0_mean: float = math.log(200.0)
     f0_std: float = 0.25
+    synth: str = "harmonic"
+
+    def __post_init__(self):
+        if self.synth not in ("harmonic", "pulse"):
+            raise ValueError(f"unknown synthesizer: {self.synth}")
+
+        if self.fir_taps < 1 or self.fir_taps % 2 == 0:
+            raise ValueError("fir_taps must be positive and odd")
+
+    def to_dict(self):
+        data = asdict(self)
+        if self.synth == "harmonic":
+            del data["synth"]  # Keep the original 0.1 checkpoint schema.
+        return data
 
 
 def count_params(m):
@@ -249,7 +264,7 @@ class TinyTTS(nn.Module):
         self.sigma_raw = nn.Parameter(torch.tensor(1.8546))  # softplus -> 2.0 frames
         self.dec = Decoder(c)
         self.head = nn.Conv1d(d, 2 + c.kh + c.kn, 1)
-        self.dsp = HNSynth(c)
+        self.dsp = PulseMel(c) if c.synth == "pulse" else HNSynth(c)
         with torch.no_grad():
             self.head.weight.mul_(0.1)
             self.head.bias.zero_()

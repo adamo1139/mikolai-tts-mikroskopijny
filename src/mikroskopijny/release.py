@@ -5,7 +5,6 @@ import json
 import re
 import shutil
 import subprocess
-from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -25,11 +24,15 @@ PROMPT = (
 )
 
 
-def merge(run, steps, private, identity):
+def merge(run, steps, private, identity, cfg):
     """Average only EMA generator weights, retaining private copies of the input files."""
-    if len(steps) < 2 or sorted(set(steps)) != list(steps) or steps[0] <= 0:
+    if (
+        len(steps) < (1 if cfg.synth == "pulse" else 2)
+        or sorted(set(steps)) != list(steps)
+        or steps[0] <= 0
+    ):
         raise ValueError("use at least two distinct positive steps in increasing order")
-    sums = {k: torch.zeros_like(v, dtype=torch.float64) for k, v in TinyTTS(Config()).state_dict().items()}
+    sums = {k: torch.zeros_like(v, dtype=torch.float64) for k, v in TinyTTS(cfg).state_dict().items()}
     for step in steps:
         path = run / f"step-{step:08d}.pt"
         if not path.exists() and step == steps[-1]:
@@ -41,7 +44,8 @@ def merge(run, steps, private, identity):
             raise ValueError(f"{path}: unexpected step or training identity")
         if (
             state["format"] != 1
-            or state["config"] != asdict(Config())
+            or state["config"] != cfg.to_dict()
+            or (cfg.synth == "pulse" and state.get("hybrid_from") != 150000)
             or state["frontend"] != frontend_fingerprint()
         ):
             raise ValueError(f"{path}: incompatible config or frontend")
@@ -68,15 +72,20 @@ def render(model, text, path):
     sf.write(path, wav, model.cfg.sr, subtype="PCM_16")
 
 
-def prepare(run, output, steps, repo, revision):
+def prepare(run, output, steps, repo, revision, *, hybrid=False):
     if output.exists():
         raise FileExistsError(output)
     settings = json.loads((run / "config.json").read_text(encoding="utf-8"))
     identity = settings["identity"]
+    cfg = Config()
+    if hybrid:
+        if len(steps) != 1 or steps[0] <= 150000 or repo == REPO:
+            raise ValueError("use one fine-tuned EMA after 150k and a separate 0.2 repository")
+        cfg = Config(synth="pulse", fir_taps=settings["model"]["fir_taps"])
     if (
         identity["speaker"] != "poziomka"
         or identity["world"] != 8
-        or settings["args"]["gan_start"] != 90000
+        or (not hybrid and settings["args"]["gan_start"] != 90000)
     ):
         raise ValueError("run settings disagree with the Poziomka model card")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -84,33 +93,51 @@ def prepare(run, output, steps, repo, revision):
         stage = Path(tmp) / "stage"
         private, public = stage / "checkpoints", stage / "hf"
         private.mkdir(parents=True)
-        weights = merge(run, steps, private, identity)
+        weights = merge(run, steps, private, identity, cfg)
         samples = public / "probki"
         samples.mkdir(parents=True)
         metadata = dict(
             format=1,
             model_type="mikroskopijny",
-            config=asdict(Config()),
+            config=cfg.to_dict(),
             frontend=frontend_fingerprint(),
             sampling_rate=Config().sr,
             language="pl",
             speaker=identity["speaker"],
-            wsm=dict(source="ema", steps=list(steps), weighting="uniform"),
             code_revision=revision,
         )
+        if hybrid:
+            metadata.update(step=steps[0], source="ema", hybrid_from=150000)
+        else:
+            metadata["wsm"] = dict(source="ema", steps=list(steps), weighting="uniform")
         (public / "config.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
         path = public / "model.safetensors"
         save_file(weights, path, metadata={"format": "pt"})
         model = load(public)
-        if count_params(model) != 98966:
+        if count_params(model) != (98821 + cfg.fir_taps if hybrid else 98966):
             raise ValueError("parameter count disagrees with the model card")
         shutil.copyfile(ROOT / "hf/LICENSE", public / "LICENSE")
         card = (ROOT / "hf/README.md").read_text(encoding="utf-8")
         values = dict(
+            version="0.2" if hybrid else "0.1",
+            parameters=f"{count_params(model):_}".replace("_", " "),
+            engine=(
+                f"Syntezator PulseMel generuje ciąg impulsów na podstawie wysokości głosu. Filtruje impulsy i szum na wspólnej siatce STFT, a po syntezie stosuje filtr FIR o {cfg.fir_taps} współczynnikach."
+                if hybrid
+                else "Syntezator sumuje do 80 składowych harmonicznych i dodaje filtrowany szum."
+            ),
+            origin=(
+                "Trening hybrydy rozpoczęto od wag EMA z kroku 150 000. Po zmianie syntezatora dotrenowano cały generator na tym samym zbiorze. Udostępnione wagi to EMA z kroku **"
+                + f"{steps[0]:_}".replace("_", " ")
+                + "**."
+                if hybrid
+                else "Wagi do syntezy powstały przez uśrednienie wag EMA generatora z kroków **"
+                + ", ".join(f"{step:_}".replace("_", " ") for step in steps)
+                + "**. Każdy checkpoint miał taki sam udział w średniej (WSM)."
+            ),
             repo=repo,
             revision=revision,
             size=f"{path.stat().st_size / 1024:.1f}".replace(".", ","),
-            steps=", ".join(f"{step:_}".replace("_", " ") for step in steps),
             train=f"{settings['train_clips']:_}".replace("_", " "),
             validation=str(settings["val_clips"]),
         )
@@ -126,7 +153,7 @@ def prepare(run, output, steps, repo, revision):
         comparison.mkdir()
         latest = load(private / f"step-{steps[-1]:08d}.pt")
         render(latest, PROMPT, comparison / f"ema-{steps[-1]}.wav")
-        render(model, PROMPT, comparison / "wsm.wav")
+        render(model, PROMPT, comparison / ("export.wav" if hybrid else "wsm.wav"))
         stage.rename(output)
 
 
@@ -134,8 +161,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path, help="New directory outside the checkout")
-    parser.add_argument("--repo", default=REPO)
-    parser.add_argument("--steps", nargs="+", type=int, default=STEPS)
+    parser.add_argument("--repo")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--steps", nargs="+", type=int)
+    group.add_argument("--hybrid-step", type=int, help="Export one fine-tuned EMA as 0.2")
     args = parser.parse_args()
     torch.set_num_threads(1)
     if not (ROOT / "hf/README.md").exists():
@@ -145,7 +174,10 @@ def main():
         ["git", "status", "--porcelain", "--", "src", "hf", "pyproject.toml"], cwd=ROOT
     ):
         parser.error("commit changes to the code and template before pinning a revision")
-    prepare(args.run, args.output, args.steps, args.repo, revision)
+    hybrid = args.hybrid_step is not None
+    args.repo = args.repo or (REPO.replace("-0.1-", "-0.2-") if hybrid else REPO)
+    steps = [args.hybrid_step] if hybrid else (args.steps or STEPS)
+    prepare(args.run, args.output, steps, args.repo, revision, hybrid=hybrid)
     print(f"Porównanie: {args.output / 'porownanie'}")
     print(f"Paczka dla {args.repo}: {args.output / 'hf'} (lokalnie)")
 

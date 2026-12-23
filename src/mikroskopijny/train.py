@@ -7,7 +7,6 @@ import os
 import time
 from contextlib import ExitStack
 from copy import deepcopy
-from dataclasses import asdict
 from pathlib import Path
 
 import soundfile as sf
@@ -36,7 +35,14 @@ def parse():
     p.add_argument("--fused-adamw", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--profile-steps", type=int, default=0, help="Record an operator table after 10 steps")
     p.add_argument("--output", type=Path, required=True)
-    p.add_argument("--resume", type=Path)
+    start = p.add_mutually_exclusive_group()
+    start.add_argument("--resume", type=Path)
+    start.add_argument(
+        "--init-hybrid", type=Path, help="Fine-tune PulseMel from a full 0.1 training checkpoint (EMA)"
+    )
+    p.add_argument(
+        "--fir-taps", type=int, choices=(65, 129, 257, 513), help="PulseMel FIR length on initialization"
+    )
     p.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     p.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--steps", type=int, default=150000)
@@ -69,6 +75,8 @@ def parse():
     p.add_argument("--wandb", metavar="PROJECT", help="Log metrics and generated samples from rank 0")
     p.add_argument("--wandb-name", help="W&B run name (default: output directory name)")
     a = p.parse_args()
+    if a.fir_taps is not None and not a.init_hybrid:
+        p.error("--fir-taps requires --init-hybrid; resume reads the saved filter length")
     if a.reset_sampler and not a.resume:
         p.error("--reset-sampler requires --resume")
     if min(a.batch_frames, a.profile_steps) < 0:
@@ -209,6 +217,26 @@ def start_wandb(a, settings, resources):
     return tracker
 
 
+def initialize_hybrid(net, state):
+    """Reuse the EMA generator. A centered extension keeps the FIR delay unchanged."""
+    if (
+        state["format"] != 1
+        or state["frontend"] != frontend_fingerprint()
+        or state["config"] != Config().to_dict()
+        or net.cfg.synth != "pulse"
+    ):
+        raise ValueError("expected a 0.1 generator for hybrid initialization")
+    weights = dict(state["ema"])
+    del weights["dsp.theta"]
+    pad = (net.cfg.fir_taps - Config().fir_taps) // 2
+    if pad < 0 or weights["dsp.fir"].shape != (Config().fir_taps,):
+        raise ValueError("incompatible FIR length")
+    weights["dsp.fir"] = torch.nn.functional.pad(weights["dsp.fir"], (pad, pad))
+    if not all(torch.isfinite(v).all() for v in weights.values()):
+        raise ValueError("nonfinite EMA weights")
+    net.load_state_dict(weights, strict=True)
+
+
 def run(a, rank, world, device, resources):
     out = a.output
     if rank == 0:
@@ -245,10 +273,20 @@ def run(a, rank, world, device, resources):
         seed=a.seed,
         packed=bool(a.pack),
     )
-    cfg = Config()
+    checkpoint = a.resume or a.init_hybrid
+    state = torch.load(checkpoint, map_location="cpu", weights_only=True) if checkpoint else None
+    if a.init_hybrid:
+        cfg = Config(synth="pulse", fir_taps=a.fir_taps or 129)
+    elif a.resume:
+        cfg = Config(**state["config"])
+    else:
+        cfg = Config()
     torch.manual_seed(a.seed)
-    net = TinyTTS(cfg).to(device)
-    net.dsp.fused = a.fused_harmonics and device.type == "cuda"
+    net = TinyTTS(cfg)
+    if a.init_hybrid:
+        initialize_hybrid(net, state)
+    net = net.to(device)
+    net.dsp.fused = cfg.synth == "harmonic" and a.fused_harmonics and device.type == "cuda"
     fused_adamw = a.fused_adamw and device.type == "cuda"
     ema = deepcopy(net).eval().requires_grad_(False)
     opt = torch.optim.AdamW(
@@ -261,33 +299,35 @@ def run(a, rank, world, device, resources):
         betas=(0.9, 0.98),
     )
     # Keep optimizer state available across a pause in adversarial training.
-    state = torch.load(a.resume, map_location="cpu", weights_only=True) if a.resume else None
     critics = critic_opt = ddp_critics = None
-    if a.gan_start or (state and state.get("critics") is not None):
+    if a.gan_start or (a.resume and state.get("critics") is not None):
         critics = Critics().to(device)
         critic_opt = torch.optim.AdamW(
             critics.parameters(), lr=a.critic_lr, betas=(0.8, 0.99), fused=fused_adamw
         )
     start = sampler_start = 0
+    hybrid_from = None
     if state is not None:
         if (
             state["format"] != 1
-            or state["config"] != asdict(cfg)
+            or (not a.init_hybrid and state["config"] != cfg.to_dict())
             or state["frontend"] != frontend_fingerprint()
         ):
             raise ValueError("incompatible resume data, global batch, model or seed")
         start = state["step"]
+        hybrid_from = start if a.init_hybrid else state.get("hybrid_from")
         sampler_start = sampler_offset(state, identity, a.reset_sampler)
         if start >= a.steps:
             raise ValueError(f"--steps must exceed checkpoint step {start}")
-        net.load_state_dict(state["model"])
-        ema.load_state_dict(state["ema"])
-        restore_optimizer(opt, state["optimizer"])
-        if state["critics"] is not None:
-            critics.load_state_dict(state["critics"])
-            restore_optimizer(critic_opt, state["critic_optimizer"])
-            for group in critic_opt.param_groups:
-                group["lr"] = a.critic_lr
+        if a.resume:
+            net.load_state_dict(state["model"])
+            ema.load_state_dict(state["ema"])
+            restore_optimizer(opt, state["optimizer"])
+            if state["critics"] is not None:
+                critics.load_state_dict(state["critics"])
+                restore_optimizer(critic_opt, state["critic_optimizer"])
+                for group in critic_opt.param_groups:
+                    group["lr"] = a.critic_lr
         del state
     model = wrap(net)
     if a.gan_start:
@@ -319,10 +359,11 @@ def run(a, rank, world, device, resources):
     if rank == 0:
         args = {k: str(v) if isinstance(v, Path) else v for k, v in vars(a).items()}
         settings = dict(
-            model=asdict(cfg),
+            model=cfg.to_dict(),
             args=args,
             identity=identity,
             start_step=start,
+            hybrid_from=hybrid_from,
             parameters=count_params(net),
             train_clips=len(train),
             val_clips=len(valid),
@@ -427,10 +468,11 @@ def run(a, rank, world, device, resources):
             if save:
                 export = dict(
                     format=1,
-                    config=asdict(cfg),
+                    config=cfg.to_dict(),
                     frontend=frontend_fingerprint(),
                     step=step,
                     ema=ema.state_dict(),
+                    hybrid_from=hybrid_from,
                 )
                 full = dict(
                     **export,

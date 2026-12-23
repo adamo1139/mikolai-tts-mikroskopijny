@@ -10,9 +10,9 @@ tags:
 - audio
 ---
 
-# MikołAI Mikroskopijny 0.1
+# MikołAI Mikroskopijny {{version}}
 
-Polski syntezator mowy z jednym głosem męskim o nazwie **Poziomka**. Ma **98 966 parametrów**. Przyjmuje zwykły tekst po polsku i generuje dźwięk mono w 24 kHz. Działa na CPU bez zewnętrznego wokodera i bez eSpeak.
+Polski syntezator mowy z jednym głosem męskim o nazwie **Poziomka**. Ma **{{parameters}} parametrów**. Przyjmuje zwykły tekst po polsku i generuje dźwięk mono w 24 kHz. Działa na CPU bez zewnętrznego wokodera i bez eSpeak.
 
 Plik [model.safetensors](model.safetensors) zajmuje {{size}} KiB. To rozmiar samych wag FP32 z nagłówkiem. Uruchomienie przykładu wymaga również Pythona i biblioteki PyTorch.
 
@@ -59,13 +59,13 @@ sf.write("poziomka.wav", wav, model.cfg.sr)
 
 ## Jak powstaje głos
 
-Moduł wymowy z [MikołAI Tyci](https://github.com/adamo1139/mikolai-tts-tyci) rozwija zapis liczb i skrótów, wyznacza głoski oraz oznacza akcent. Sieć przewiduje czas trwania głosek, wysokość głosu, dźwięczność i obwiednie widmowe. Syntezator sumuje do 80 składowych harmonicznych i dodaje filtrowany szum. Architektura bazuje na [AuroraTTS-100K](https://huggingface.co/AuroraAI-Research/AuroraTTS-100K).
+Moduł wymowy z [MikołAI Tyci](https://github.com/adamo1139/mikolai-tts-tyci) rozwija zapis liczb i skrótów, wyznacza głoski oraz oznacza akcent. Sieć przewiduje czas trwania głosek, wysokość głosu, dźwięczność i obwiednie widmowe. {{engine}} Architektura bazuje na [AuroraTTS-100K](https://huggingface.co/AuroraAI-Research/AuroraTTS-100K).
 
 ## Dane i trening
 
-Model trenowano od zera na około 1500 godzinach polskiej mowy syntetycznej wygenerowanej przez VoxCPM2. Zbiór treningowy zawierał {{train}} wypowiedzi, a walidacyjny {{validation}}. Trening prowadzono na ośmiu kartach RTX 3090 Ti. Od kroku 90 000 generator uczył się również z udziałem trzech dyskryminatorów widmowych.
+Model bazowy trenowano od zera na około 1500 godzinach polskiej mowy syntetycznej wygenerowanej przez VoxCPM2. Zbiór treningowy zawierał {{train}} wypowiedzi, a walidacyjny {{validation}}. Trening prowadzono na ośmiu kartach RTX 3090 Ti. W krokach 90 000–150 000 generator uczył się również z udziałem trzech dyskryminatorów widmowych.
 
-Wagi do syntezy powstały przez uśrednienie wag EMA generatora z kroków **{{steps}}**. Każdy checkpoint miał taki sam udział w średniej (WSM). Konfigurację i listę kroków zawiera [config.json](config.json).
+{{origin}} Konfigurację zawiera [config.json](config.json).
 
 ## Ograniczenia
 
